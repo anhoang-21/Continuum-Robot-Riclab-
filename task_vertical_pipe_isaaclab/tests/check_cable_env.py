@@ -81,7 +81,7 @@ def check_hold(env):
         env.reset_buf[:] = False
     tip = env._measure()["tip"]
     drift = (tip - p0).norm(dim=1).max().item() * 1000
-    qd = env.robot.data.joint_vel.abs().max().item()
+    qd = env.robot.data.joint_vel.torch.abs().max().item()
     T = env.tension
     print(f"[2] hold {args.hold_steps} steps, zero action: tip drift max {drift:.2f} mm, max |qdot| {qd:.3f}, "
           f"tension {T.min().item():.2f} .. {T.max().item():.2f} N (preload {env.cfg.cable_preload})")
@@ -98,7 +98,7 @@ def check_pull(env):
     for _ in range(30):
         env.step(act)
         env.reset_buf[:] = False
-    q = env.robot.data.joint_pos[:, jy].mean(1)
+    q = env.robot.data.joint_pos.torch[:, jy].mean(1)
     cmd = env.bend_cmd[:, 0, 0] / 5.0
     T = env.tension
     print(f"[3] motor 0 pulled 30 steps: bend command {cmd[0].item():.4f} rad/joint, measured mean joint angle "

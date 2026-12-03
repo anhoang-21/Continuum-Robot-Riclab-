@@ -53,6 +53,14 @@ parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--ppo-device", type=str, default="cpu",
                     help="PPO device (the MuJoCo trainer's --device, cpu). The PhysX device is --device")
 parser.add_argument("--eval-freq", type=int, default=50_000, help="Evaluation every N steps (0 = off)")
+parser.add_argument("--eval-episodes", type=int, default=20,
+                    help="Episodes per evaluation (with many envs they run in parallel: n_envs costs as much as 20)")
+parser.add_argument("--steps-per-env", type=int, default=512,
+                    help="Rollout length per env and PPO update (SB3 n_steps; use ~32 with hundreds of envs)")
+parser.add_argument("--batch-size", type=int, default=1024, help="PPO minibatch size (SB3 batch_size)")
+parser.add_argument("--fast", action="store_true",
+                    help="preset for a fast GPU run: 512 envs, 32 steps/env, 10M steps, PPO on cuda, eval every 500k "
+                         "with 512 episodes (explicit options still win)")
 parser.add_argument("--checkpoint-freq", type=int, default=200_000, help="Checkpoint every N steps")
 parser.add_argument("--stop-at", type=int, default=0,
                     help="Stop after this many steps; the learning-rate schedule still spans --timesteps (0 = off)")
@@ -70,6 +78,14 @@ parser.set_defaults(device="cuda:0")      # PhysX GPU pipeline (the CPU pipeline
 if not any(a.startswith("--/app/vulkan") for a in sys.argv):
     sys.argv.append("--/app/vulkan=false")
 args, _ = parser.parse_known_args()
+if args.fast:
+    given = set(a.split("=")[0] for a in sys.argv[1:])
+    for opt, key, val in (("--n-envs", "n_envs", 512), ("--steps-per-env", "steps_per_env", 32),
+                          ("--timesteps", "timesteps", 10_000_000), ("--ppo-device", "ppo_device", "cuda:0"),
+                          ("--eval-freq", "eval_freq", 500_000), ("--eval-episodes", "eval_episodes", 512),
+                          ("--checkpoint-freq", "checkpoint_freq", 1_000_000)):
+        if opt not in given:
+            setattr(args, key, val)
 args.headless = not args.viewer
 app = AppLauncher(args).app
 
@@ -131,14 +147,18 @@ def main():
     print(f"  Assisted starts : {args.assist:.0%} of training episodes (eval: 0%)")
     print(f"  Wall contact    : -{args.contact_penalty} per step  |  random pipe offset <= {args.max_offset * 100:.0f} cm")
     print(f"  Devices         : PPO {args.ppo_device} | PhysX {cfg.sim.device}")
+    print(f"  PPO rollout     : {args.n_envs} envs x {args.steps_per_env} steps = {args.n_envs * args.steps_per_env:,} "
+          f"samples, minibatch {args.batch_size}, 10 epochs | eval {args.eval_episodes} episodes / {args.eval_freq:,} steps")
     print(f"  Models -> {models_dir}")
     print(f"  Logs   -> {logs_dir}   (tensorboard --logdir {os.path.join(TASK_DIR, 'logs')})")
     print("=" * 75)
 
     env = RslRlVecEnvWrapper((CableVerticalPipeEnv if args.actuation == "cable" else VerticalPipeEnv)(cfg))
-    agent_cfg = make_agent_cfg(args.n_envs, args.timesteps, gamma=args.gamma, seed=args.seed)
+    agent_cfg = make_agent_cfg(args.n_envs, args.timesteps, gamma=args.gamma, seed=args.seed,
+                               steps_per_env=args.steps_per_env, batch_size=args.batch_size)
     runner = PipeRunner(env, agent_cfg, log_dir=logs_dir, device=args.ppo_device, models_dir=models_dir,
-                        eval_freq=args.eval_freq, n_eval_episodes=20, checkpoint_freq=args.checkpoint_freq)
+                        eval_freq=args.eval_freq, n_eval_episodes=args.eval_episodes,
+                        checkpoint_freq=args.checkpoint_freq)
     runner.add_git_repo_to_log(__file__)
     if args.resume:
         print(f"\nResuming from {args.resume}")
@@ -147,7 +167,7 @@ def main():
                     map_location=args.ppo_device)
         runner.alg.set_schedule(1e-4, 1e-5, args.timesteps)
 
-    iterations = num_iterations(args.stop_at or args.timesteps, args.n_envs)
+    iterations = num_iterations(args.stop_at or args.timesteps, args.n_envs, args.steps_per_env)
     start = time.time()
     try:
         runner.learn(num_learning_iterations=iterations)
@@ -160,7 +180,7 @@ def main():
     best_path = os.path.join(models_dir, "best_model.pt")
     if not os.path.exists(best_path):
         best_path = os.path.join(models_dir, "final_model.pt")
-    print(f"Watch it:  D:\\Isaacsim\\env_isaaclab\\Scripts\\python.exe play_vertical_pipe.py --checkpoint {best_path}")
+    print(f"Watch it:  {sys.executable} play_vertical_pipe.py --checkpoint {best_path}")
 
 
 if __name__ == "__main__":

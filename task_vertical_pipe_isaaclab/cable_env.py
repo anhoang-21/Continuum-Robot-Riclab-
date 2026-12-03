@@ -16,6 +16,14 @@ recomputed from the PhysX link poses at every 2 ms physics step (the motors move
 the 20 ms env step). Nothing about the bend is commanded: the shape of every section comes from the
 cable forces, the backbone and the contact with the pipe wall.
 
+Two command modes (cfg.command):
+    "motor"  action[:6] = lead-screw speeds (a policy trained with train_vertical_pipe.py --actuation cable)
+    "bend"   action[:6] = bend-vector rates of the 3 sections, exactly as in the joint env; the bend command
+             is integrated as there (mdp.update_commands) and the 6 screws are set to M @ bend, the cable
+             compensation law (cable_model.bend_to_motor_matrix: the cables of sections 2 / 3 also pass
+             the sections below). Joint-trained policies, the image-based student and the vision /
+             language pipelines (they all command bend rates) run on the tendon-driven robot this way.
+
 The observation is the 33 numbers of the joint env, with the 6 "bend command" entries replaced by the
 bend that the motor positions correspond to (first-order model, cable_model.bend_to_motor_matrix),
 optionally + 6 cable-pair tension differences (cfg.obs_tension, a load-cell signal on the real robot).
@@ -31,7 +39,13 @@ import constants as C
 import mdp
 from isaaclab.actuators import ImplicitActuatorCfg
 from isaaclab.utils import configclass
-from isaaclab.utils.math import convert_quat, matrix_from_quat
+from isaaclab.utils.math import matrix_from_quat
+import warp as wp
+
+
+def _torch(a):
+    """Isaac Sim 6 tensor views return warp arrays (Isaac Sim 5: torch tensors)."""
+    return wp.to_torch(a) if isinstance(a, wp.array) else a
 
 import cable_model as CM
 from vertical_pipe_env import VerticalPipeEnv, VerticalPipeEnvCfg
@@ -52,6 +66,7 @@ class CableVerticalPipeEnvCfg(VerticalPipeEnvCfg):
     backbone_damping: float = C.JOINT_DAMPING
     backbone_rest_at_start: bool = True    # spring rest angle = start pose (no start transient); False: straight
     obs_tension: bool = False              # +6 observation entries: cable pair tension differences
+    command: str = "motor"                 # "motor": action = screw speeds | "bend": bend rates -> M @ bend (see top)
     # -- drawing (play / video only): the cables as coloured lines, brightness = tension
     draw_cables: bool = False
     draw_cables_max_envs: int = 16
@@ -61,7 +76,7 @@ class CableVerticalPipeEnvCfg(VerticalPipeEnvCfg):
         super().sync()
         self.scene.robot.actuators["bend"] = ImplicitActuatorCfg(
             joint_names_expr=["Seg.*_[xy]"], stiffness=self.backbone_stiffness, damping=self.backbone_damping,
-            effort_limit_sim=C.BEND_FORCE_LIMIT, velocity_limit_sim=1.0e4, armature=C.JOINT_ARMATURE, friction=0.0,
+            joint_effort_limit=C.BEND_FORCE_LIMIT, joint_velocity_limit=1.0e4, armature=C.JOINT_ARMATURE, friction=0.0,
         )
         self.observation_space = mdp.OBS_DIM + (CM.N_MOTORS if self.obs_tension else 0)
 
@@ -96,9 +111,9 @@ class CableVerticalPipeEnv(VerticalPipeEnv):
     def _read_com_offsets(self):
         """Centre of mass of the cable bodies in their link frames (N, 16, 3)."""
         try:
-            com = self.robot.data.body_com_pos_b
+            com = self.robot.data.body_com_pos_b.torch
         except AttributeError:
-            com = self.robot.root_physx_view.get_coms().to(self.device)[..., :3]
+            com = _torch(self.robot.root_view.get_coms()).to(self.device)[..., :3]
         return com[:, self._cable_ids].clone()
 
     # ------------------------------------------------------------------
@@ -116,6 +131,11 @@ class CableVerticalPipeEnv(VerticalPipeEnv):
     def _pre_physics_step(self, actions: torch.Tensor):
         self.actions = torch.clamp(actions.to(torch.float64), -1.0, 1.0)
         self._s_prev = self.motor_cmd.clone()
+        if self.cfg.command == "bend":                      # cable compensation law: screws = M @ bend command
+            mdp.update_commands(self.bend_cmd, self.elev_cmd, self.actions)
+            self.motor_cmd.copy_(torch.clamp(self._motor_from_bend(self.bend_cmd), -self._lim, self._lim))
+            self._write_targets()
+            return
         s = torch.clamp(self.motor_cmd + self.actions[:, :CM.N_MOTORS] * self._rate, -self._lim, self._lim)
         bend = self._bend_from_motor(s)                     # same limit as the joint env: |bend| <= THETA_MAX per section
         theta = torch.linalg.norm(bend, dim=2, keepdim=True)
@@ -135,12 +155,12 @@ class CableVerticalPipeEnv(VerticalPipeEnv):
     # Physics: cable forces at every physics step
     # ------------------------------------------------------------------
     def _link_state(self):
-        view = self.robot.root_physx_view
+        view = self.robot.root_view
         ids = self._cable_ids
-        tf, vel = view.get_link_transforms()[:, ids], view.get_link_velocities()[:, ids]
+        tf, vel = _torch(view.get_link_transforms())[:, ids], _torch(view.get_link_velocities())[:, ids]
         n = tf.shape[0]
         pos = tf[..., :3] - self.scene.env_origins[:, None, :]
-        rot = matrix_from_quat(convert_quat(tf[..., 3:7].reshape(-1, 4), to="wxyz")).view(n, len(ids), 3, 3)
+        rot = matrix_from_quat(tf[..., 3:7].reshape(-1, 4)).view(n, len(ids), 3, 3)     # PhysX / Isaac Lab 3: (x, y, z, w)
         com = pos + torch.einsum("nbij,nbj->nbi", rot, self._com_b)
         return pos, rot, com, vel[..., :3], vel[..., 3:]
 
@@ -156,14 +176,15 @@ class CableVerticalPipeEnv(VerticalPipeEnv):
         self._wrench[0][:, self._cable_ids] = force
         self._wrench[1][:, self._cable_ids] = torque
         # world-frame force / torque about the COM of every body, for the next physics step
-        self.robot.root_physx_view.apply_forces_and_torques_at_position(
-            force_data=self._wrench[0].view(-1, 3), torque_data=self._wrench[1].view(-1, 3), position_data=None,
+        self.robot.root_view.apply_forces_and_torques_at_position(
+            force_data=wp.from_torch(self._wrench[0].reshape(-1, 3).contiguous()),
+            torque_data=wp.from_torch(self._wrench[1].reshape(-1, 3).contiguous()), position_data=None,
             indices=self.robot._ALL_INDICES, is_global=True)
 
     def _simulate(self):
         if not self._cable_ready:
             return super()._simulate()
-        is_rendering = self.sim.has_gui() or self.sim.has_rtx_sensors()
+        is_rendering = self.sim.is_rendering
         n = self.cfg.decimation
         for i in range(n):
             s = self._s_prev + (self.motor_cmd - self._s_prev) * ((i + 1) / n)     # the screws turn at constant speed
@@ -171,7 +192,7 @@ class CableVerticalPipeEnv(VerticalPipeEnv):
             self._sim_step_counter += 1
             self.sim.step(render=False)
             if self._sim_step_counter % self.cfg.sim.render_interval == 0 and is_rendering:
-                self.sim.render()
+                self.sim.render(skip_app_pumping=not self.render_enabled)
         self.scene.update(dt=self.step_dt)
         if self.cfg.draw_cables:
             self._draw_cables()
@@ -204,17 +225,17 @@ class CableVerticalPipeEnv(VerticalPipeEnv):
 
         joint_pos = torch.zeros(len(idx), self.robot.num_joints, device=self.device)
         joint_pos[:, self._q_to_joint] = torch.as_tensor(qpos, dtype=torch.float32, device=self.device)
-        self.robot.write_joint_state_to_sim(joint_pos, torch.zeros_like(joint_pos), env_ids=idx)
+        self.robot.write_joint_state_to_sim_index(position=joint_pos, velocity=torch.zeros_like(joint_pos), env_ids=idx)
         self._bb_target[idx] = joint_pos if self.cfg.backbone_rest_at_start else 0.0
         self._write_targets()
-        self.robot.set_joint_position_target(self._targets[idx], env_ids=idx)
+        self._set_position_targets(self._targets[idx], env_ids=idx)
         pose = torch.zeros(len(idx), 7, device=self.device)
         pose[:, :2] = (self.pipe_xy[idx] + self.scene.env_origins[idx, :2].to(f64)).float()
         pose[:, 2] = (self.z_top[idx] + self.scene.env_origins[idx, 2].to(f64)).float()
-        pose[:, 3] = 1.0
-        self.pipe.write_root_pose_to_sim(pose, env_ids=idx)
+        pose[:, 6] = 1.0                                   # quaternion (x, y, z, w)
+        self.pipe.write_root_pose_to_sim_index(root_pose=pose, env_ids=idx)
         # the link poses / cable holes must follow the written joint state before the next physics step
-        from isaacsim.core.simulation_manager import SimulationManager
+        from isaaclab_physx.physics import PhysxManager as SimulationManager
         SimulationManager.get_physics_sim_view().update_articulations_kinematic()
 
     def restore(self, snap):

@@ -30,15 +30,18 @@ sys.path.insert(0, TASK_DIR)
 
 from multi_pipe import OverviewCamera  # noqa: E402
 from perception import PipeDetector, detect_all  # noqa: E402
-from vlm import PROMPTS, QwenGrounder, select_in_box  # noqa: E402
+from vlm import PROMPTS, QwenGrounder, box_around, choose_som, select_in_box  # noqa: E402
 
 parser = argparse.ArgumentParser(description="VLM grounding accuracy on the multi-pipe overview images")
 parser.add_argument("--data", default=os.path.join(TASK_DIR, "data", "grounding"))
 parser.add_argument("--device", default="cuda")
-parser.add_argument("--model", default="2b", help="2b | 4b | a Hugging Face id")
+parser.add_argument("--model", default="4b", help="4b (default) | 2b | a Hugging Face id")
 parser.add_argument("--limit", type=int, default=0)
 parser.add_argument("--prompt", default="v1", choices=["v1", "v2"])
 parser.add_argument("--kind", default="", help="only this instruction kind (color / position)")
+parser.add_argument("--color-hints", action="store_true", help="som: also give the measured body colour of every pipe")
+parser.add_argument("--method", default="box", choices=["box", "som"],
+                    help="box: the VLM draws a box | som: numbered pipes + measured geometry, the VLM answers a number")
 parser.add_argument("--tag", default="", help="suffix of the results file")
 args = parser.parse_args()
 
@@ -52,15 +55,22 @@ def main():
     if args.limit:
         rows = rows[:args.limit]
     grounder = QwenGrounder(args.model, device=args.device, prompt=PROMPTS[args.prompt])
-    print(f"model loaded in {grounder.load_s:.1f} s on {args.device}; {len(rows)} scenes", flush=True)
-    out = open(os.path.join(args.data, f"results{args.tag}.jsonl"), "w", encoding="utf-8")
+    print(f"{grounder.model_id} loaded in {grounder.load_s:.1f} s on {args.device}; {len(rows)} scenes, "
+          f"method {args.method}", flush=True)
+    out = open(os.path.join(args.data, f"results_{args.method}{'c' if args.color_hints else ''}_{args.model}{args.tag}.jsonl"), "w", encoding="utf-8")
     stats = {}
     t0 = time.time()
     for n, r in enumerate(rows):
         rgb = np.array(Image.open(os.path.join(args.data, f"{r['id']:04d}.png")).convert("RGB"))
         depth = np.load(os.path.join(args.data, f"{r['id']:04d}_depth.npz"))["depth"].astype(np.float32)
-        box, text, sec = grounder.ground(rgb, r["instruction"])
         xy, z = np.array(r["pipe_xy"]), np.array(r["z_top"])
+        if args.method == "som":
+            pipes = detect_all(det, rgb.astype(np.float32) / 255.0, depth, cam.K, cam.EYE, cam.rot)
+            k, text, sec, _ = choose_som(grounder.ask, rgb, pipes, cam.project, cam.EYE, r["instruction"],
+                                         color_hints=args.color_hints, depth=depth, cam_rot=cam.rot)
+            box = None if k is None else box_around(cam.project(np.array([*pipes[k].pipe_xy, pipes[k].z_top])))
+        else:
+            box, text, sec = grounder.ground(rgb, r["instruction"])
         mouths = cam.project(np.column_stack([xy, z]))
         ok_box, ok_3d, err = False, False, float("nan")
         if box is not None:
@@ -68,12 +78,13 @@ def main():
             nearest = int(np.argmin(np.linalg.norm(mouths - c, axis=1)))
             inside = box[0] <= mouths[r["target"], 0] <= box[2] and box[1] <= mouths[r["target"], 1] <= box[3]
             ok_box = bool(inside and nearest == r["target"])
-            pipes = detect_all(det, rgb.astype(np.float32) / 255.0, depth, cam.K, cam.EYE, cam.rot)
-            k = select_in_box(pipes, box, cam.project)
+            if args.method == "box":
+                pipes = detect_all(det, rgb.astype(np.float32) / 255.0, depth, cam.K, cam.EYE, cam.rot)
+                k = select_in_box(pipes, box, cam.project)
             if k is not None:
                 err = float(np.linalg.norm(pipes[k].pipe_xy - xy[r["target"]]))
                 ok_3d = err < 0.03
-        keys = ["all", r["kind"]] + ([f"color:{r['colors'][r['target']]}"] if r["kind"] == "color" else [])
+        keys = ["all", r["kind"]] + ([f"color:{r['colors'][r['target']]}"] if r["kind"] == "color" else [])             + ([f"position:{r['where']}"] if r.get("where") else [])
         for key in keys:
             s = stats.setdefault(key, [0, 0, 0])
             s[0] += 1

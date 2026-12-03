@@ -241,7 +241,8 @@ def main():
     out = args.output or os.path.join(TASK_DIR, "videos", f"isaac_vertical_pipe_{args.pipe_mode}_wide.mp4")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     fps = 50.0 / args.slowdown
-    writer = cv2.VideoWriter(out, cv2.VideoWriter_fourcc(*"mp4v"), fps, (args.width, args.height))
+    from isaac3_compat import Mp4Writer  # opencv without ffmpeg in Isaac Sim 6
+    writer = Mp4Writer(out, fps, (args.width, args.height))
 
     def grab(ep, step, successes, finished):
         update_markers(markers, env, finished)

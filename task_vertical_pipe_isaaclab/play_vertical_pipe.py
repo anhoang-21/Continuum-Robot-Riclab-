@@ -64,7 +64,13 @@ args, _ = parser.parse_known_args()
 if args.video:
     args.enable_cameras = True
     args.headless = True
-app = AppLauncher(args).app
+if not args.video and not getattr(args, "headless", False) and not getattr(args, "visualizer", None):
+    args.visualizer = ["kit"]                             # Isaac Lab 3.0 opens the window only with --viz kit
+# Isaac Lab 3.0 AppLauncher has its own --video (MoviePy recorder): this script records its own MP4
+_launch_ns = argparse.Namespace(**{**vars(args), "video": False})
+app = AppLauncher(_launch_ns).app
+# the launcher resolves headless / enable_cameras in the namespace it gets: copy them back (keep our --video)
+args.__dict__.update({k: v for k, v in vars(_launch_ns).items() if k != "video"})
 
 from tensordict import TensorDict  # noqa: E402
 from rsl_rl.models import MLPModel  # noqa: E402
@@ -74,6 +80,7 @@ from agent_cfg import make_agent_cfg  # noqa: E402
 from pipe_runner import OUTCOMES  # noqa: E402
 from cable_env import CableVerticalPipeEnv, CableVerticalPipeEnvCfg  # noqa: E402
 from vertical_pipe_env import VerticalPipeEnv, VerticalPipeEnvCfg  # noqa: E402
+from isaac3_compat import RgbCamera, env_view, focus_env, look_at_world  # noqa: E402
 
 FAILURE_TEXT = {"rim_hit": "HIT THE PIPE RIM", "missed_pipe": "MISSED THE PIPE", "unstable": "SIM UNSTABLE",
                 "timeout": "TIME OUT"}
@@ -121,9 +128,8 @@ def make_env(modes, num_envs, visual, render_mode=None):
     cfg.visual = visual
     cfg.scene.env_spacing = args.env_spacing
     cfg.sim.device = args.device
-    if args.video:
-        cfg.viewer.resolution = (1280, 720)
-    return (CableVerticalPipeEnv if args.actuation == "cable" else VerticalPipeEnv)(cfg, render_mode=render_mode)
+    # Isaac Lab 3.0: render_mode="rgb_array" no longer returns frames -> the video uses its own camera (RgbCamera)
+    return (CableVerticalPipeEnv if args.actuation == "cable" else VerticalPipeEnv)(cfg)
 
 
 def act(actor, obs, env):
@@ -210,18 +216,21 @@ def run_live(actor, modes):
     """
     render_mode = "rgb_array" if args.video else None
     env = make_env(modes, len(modes), visual=not args.no_meshes, render_mode=render_mode)
-    writer, out = None, ""
+    writer, out, cam = None, "", None
     if args.video:
         import cv2
+        cam = RgbCamera("/World/PlayCamera", 1280, 720)
         out = args.output or os.path.join(TASK_DIR, "videos", f"vertical_pipe_{args.pipe_mode}.mp4")
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-        writer = cv2.VideoWriter(out, cv2.VideoWriter_fourcc(*"mp4v"), 50.0 / args.slowdown, (1280, 720))
+        from isaac3_compat import Mp4Writer  # opencv without ffmpeg in Isaac Sim 6
+        writer = Mp4Writer(out, 50.0 / args.slowdown, (1280, 720))
     results = {}
     env.auto_reset = False                      # keep the final pose on screen, then reset explicitly
     obs, _ = env.reset()
     for k, mode in enumerate(modes):
-        if env.viewport_camera_controller is not None:
-            env.viewport_camera_controller.set_view_env_index(k)
+        focus_env(env, k)
+        if cam is not None:
+            cam.look(*env_view(env, k))
         successes = 0
         for ep in range(1, args.episodes + 1):
             print(f"\n--- [{mode}] episode {ep}/{args.episodes} | pipe top at "
@@ -248,7 +257,7 @@ def run_live(actor, modes):
                                      f"contacts {info['contact_steps']:3d} | elevator {info['elevator_mm']:+6.1f} mm ")
                 if writer is not None:
                     import cv2
-                    frame = cv2.cvtColor(np.ascontiguousarray(env.render()), cv2.COLOR_RGB2BGR)
+                    frame = cam.image(env.sim)
                     frame = draw_hud(cv2, frame, env, k, ep, args.episodes, step, successes, finished)
                     for _ in range(int(args.hold * 50 / args.slowdown) if done else 1):
                         writer.write(frame)
@@ -279,19 +288,20 @@ def run_many(actor, modes, n):
     """
     render_mode = "rgb_array" if args.video else None
     env = make_env(modes, n, visual=not args.no_meshes, render_mode=render_mode)
-    if env.viewport_camera_controller is not None:
-        origins = env.scene.env_origins.cpu().numpy()
-        centre = origins.mean(axis=0) + np.array([0.09, 0.21, 0.55])        # middle of the robot / pipe area
-        extent = float(np.abs(origins[:, :2] - origins[:, :2].mean(axis=0)).max()) + 1.0
-        env.viewport_camera_controller.update_view_to_world()
-        env.viewport_camera_controller.update_view_location(
-            eye=centre + np.array([1.3 * extent, -1.3 * extent, 0.9 * extent]), lookat=centre)
-    writer, out = None, ""
+    origins = env.scene.env_origins.cpu().numpy()
+    centre = origins.mean(axis=0) + np.array([0.09, 0.21, 0.55])        # middle of the robot / pipe area
+    extent = float(np.abs(origins[:, :2] - origins[:, :2].mean(axis=0)).max()) + 1.0
+    grid_eye = centre + np.array([1.3 * extent, -1.3 * extent, 0.9 * extent])
+    look_at_world(env, grid_eye, centre)
+    writer, out, cam = None, "", None
     if args.video:
         import cv2
+        cam = RgbCamera("/World/PlayCamera", 1280, 720)
+        cam.look(grid_eye, centre)
         out = args.output or os.path.join(TASK_DIR, "videos", f"vertical_pipe_{args.pipe_mode}_{n}envs.mp4")
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-        writer = cv2.VideoWriter(out, cv2.VideoWriter_fourcc(*"mp4v"), 50.0 / args.slowdown, (1280, 720))
+        from isaac3_compat import Mp4Writer  # opencv without ffmpeg in Isaac Sim 6
+        writer = Mp4Writer(out, 50.0 / args.slowdown, (1280, 720))
     results = {m: [] for m in modes}
     steps = np.zeros(n, dtype=int)
     env.auto_reset = False
@@ -312,7 +322,7 @@ def run_many(actor, modes, n):
             steps[i] = 0
         if writer is not None:
             import cv2
-            frame = cv2.cvtColor(np.ascontiguousarray(env.render()), cv2.COLOR_RGB2BGR)
+            frame = cam.image(env.sim)
             text = f"{n} robots | " + " | ".join(
                 f"{m}: {results[m].count('success')}/{len(results[m])} success" for m in modes)
             cv2.putText(frame, text, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (20, 20, 20), 2, cv2.LINE_AA)

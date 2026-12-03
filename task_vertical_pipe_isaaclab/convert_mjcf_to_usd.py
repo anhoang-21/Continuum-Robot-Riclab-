@@ -145,7 +145,19 @@ def postprocess_robot_usd(path, visual):
         for prim in stage.Traverse():
             if prim.GetName().endswith("_col") and "/visuals/" in str(prim.GetPath()):
                 UsdGeom.Imageable(prim).MakeInvisible()
+    else:
+        show_segment_colliders(stage)
     stage.GetRootLayer().Save()
+
+
+def show_segment_colliders(stage):
+    """Isaac Sim 6 importer: colliders have purpose 'guide' (not rendered). Without the CAD meshes the robot
+    would be invisible, so the 15 segment cylinders (orange, like MuJoCo's group 3) are drawn."""
+    from pxr import UsdGeom, UsdPhysics
+
+    for prim in stage.Traverse():
+        if prim.HasAPI(UsdPhysics.CollisionAPI) and prim.GetName().endswith("_col"):
+            UsdGeom.Imageable(prim).GetPurposeAttr().Set(UsdGeom.Tokens.default_)
 
 
 # ---------------------------------------------------------------------------
@@ -314,10 +326,13 @@ def write_pipe_usd(path, pipe_mode):
 def main():
     parser = argparse.ArgumentParser(description="MJCF -> USD for the continuum robot vertical-pipe task")
     parser.add_argument("--mjcf", default=C.SOURCE_MJCF, help="source MJCF (ContinuumRobot_Native.xml)")
-    parser.add_argument("--mesh-dir", default=r"D:\mujoco\Continuum_MuJoCo\urdf",
-                        help="folder with the .obj meshes referenced by the MJCF (visual USD only)")
+    parser.add_argument("--mesh-dir", default=os.path.join(TASK_DIR, "assets", "meshes"),
+                        help="folder with the .obj meshes referenced by the MJCF (visual USD only); "
+                             "make it from the CAD STL files with prepare_meshes.py")
     parser.add_argument("--no-visual", action="store_true", help="only build the collider-only USD")
     parser.add_argument("--pipes-only", action="store_true", help="only rewrite pipe_rig.usd / pipe_random.usd")
+    parser.add_argument("--visual-only", action="store_true",
+                        help="only build continuum_visual.usd (physics USD and pipes are left untouched)")
     from isaaclab.app import AppLauncher
     AppLauncher.add_app_launcher_args(parser)
     if not any(a.startswith("--/app/vulkan") for a in sys.argv):
@@ -325,7 +340,7 @@ def main():
     args, _ = parser.parse_known_args()
     args.headless = True
 
-    variants = {} if args.pipes_only else {"continuum_physics": False}
+    variants = {} if (args.pipes_only or args.visual_only) else {"continuum_physics": False}
     if not args.no_visual and not args.pipes_only:
         if os.path.isdir(args.mesh_dir):
             variants["continuum_visual"] = True
@@ -343,20 +358,19 @@ def main():
 
     report = []
     for name, xml in xmls.items():
-        cfg = MjcfConverterCfg(asset_path=xml, usd_dir=os.path.join(GEN_USD_DIR, name), usd_file_name=f"{name}.usd",
-                               fix_base=True, import_sites=False, force_usd_conversion=True, make_instanceable=False,
-                               self_collision=False)
+        cfg = MjcfConverterCfg(asset_path=xml, usd_dir=os.path.join(GEN_USD_DIR, name),
+                               fix_base=True, force_usd_conversion=True, self_collision=False)
         usd_path = MjcfConverter(cfg).usd_path
         print(f"[USD] {usd_path}")
         postprocess_robot_usd(usd_path, variants[name])
         inspect_robot_usd(usd_path, report)
 
-    for mode in C.PIPE_MODES:
+    for mode in ([] if args.visual_only else C.PIPE_MODES):
         path = write_pipe_usd(os.path.join(GEN_USD_DIR, f"pipe_{mode}.usd"), mode)
         report.append(f"pipe ({mode}): {path}  bore {C.bore_length(mode) * 1000:.0f} mm, {C.N_STAVES} box staves")
 
     text = "\n".join(report)
-    if args.pipes_only:
+    if args.pipes_only or args.visual_only:
         print(text)
         app.close()
         return

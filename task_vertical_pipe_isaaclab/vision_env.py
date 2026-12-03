@@ -35,6 +35,9 @@ from constants import CAM_FOV_DEG, CAM_HEIGHT, CAM_OFFSET, CAM_WIDTH
 from vertical_pipe_env import VerticalPipeEnv, VerticalPipeEnvCfg, VerticalPipeSceneCfg
 
 CAM_FOCAL = 10.0                          # mm (USD units); only the ratio focal / aperture matters
+# Seg15 body prim under the robot. The Isaac Sim 6 MJCF importer nests every link under its parent
+# (Geometry/base_link/Elevator_Link/Dummy_Link1/Seg1/.../Dummy_Link15/Seg15); Isaac Lab 2.x: base_link/Seg15
+SEG15_PRIM = "Geometry/base_link/Elevator_Link/" + "/".join(f"Dummy_Link{i}/Seg{i}" for i in range(1, 16))
 
 
 @configclass
@@ -42,8 +45,8 @@ class VisionPipeSceneCfg(VerticalPipeSceneCfg):
     # ROS convention (+z forward, +y down in the image); identity rotation = looking along Seg15 +z,
     # which points out of the tip face (down the robot)
     tip_cam: TiledCameraCfg = TiledCameraCfg(
-        prim_path="{ENV_REGEX_NS}/Robot/base_link/Seg15/TipCam",
-        offset=TiledCameraCfg.OffsetCfg(pos=(0.0, 0.0, CAM_OFFSET), rot=(1.0, 0.0, 0.0, 0.0), convention="ros"),
+        prim_path="{ENV_REGEX_NS}/Robot/" + SEG15_PRIM + "/TipCam",
+        offset=TiledCameraCfg.OffsetCfg(pos=(0.0, 0.0, CAM_OFFSET), rot=(0.0, 0.0, 0.0, 1.0), convention="ros"),   # rot: (x, y, z, w)
         data_types=["rgb", "distance_to_image_plane"],
         spawn=sim_utils.PinholeCameraCfg(
             focal_length=CAM_FOCAL,
@@ -95,19 +98,19 @@ class VisionPipeEnv(VerticalPipeEnv):
           rgb (N, H, W, 3) float in [0, 1], depth (N, H, W) m (0 = nothing within range),
           K (N, 3, 3), cam_pos (N, 3) env frame, cam_rot (N, 3, 3) camera->env (ROS axes).
         """
-        out = self.tip_cam.data.output
-        rgb = out["rgb"][..., :3].float() / 255.0
-        depth = out["distance_to_image_plane"][..., 0].float()
+        out = self.tip_cam.data.output                       # Isaac Lab 3.0: ProxyArray -> .torch
+        rgb = out["rgb"].torch[..., :3].float() / 255.0
+        depth = out["distance_to_image_plane"].torch[..., 0].float()
         depth = torch.nan_to_num(depth, nan=0.0, posinf=0.0, neginf=0.0)
         if self.cfg.rgb_noise_std > 0.0:
             rgb = torch.clamp(rgb + self.cfg.rgb_noise_std * torch.randn_like(rgb), 0.0, 1.0)
         if self.cfg.depth_noise_std > 0.0:
             depth = torch.where(depth > 0.0, depth + self.cfg.depth_noise_std * torch.randn_like(depth), depth)
         f64 = torch.float64
-        rot = matrix_from_quat(self.robot.data.body_link_quat_w[:, self._tip_body].to(f64))
-        pos = self.robot.data.body_link_pos_w[:, self._tip_body].to(f64) - self.scene.env_origins.to(f64)
+        rot = matrix_from_quat(self.robot.data.body_link_quat_w.torch[:, self._tip_body].to(f64))
+        pos = self.robot.data.body_link_pos_w.torch[:, self._tip_body].to(f64) - self.scene.env_origins.to(f64)
         cam_pos = pos + torch.einsum("nij,j->ni", rot, self._cam_offset)
-        return rgb, depth, self.tip_cam.data.intrinsic_matrices.to(f64), cam_pos, rot
+        return rgb, depth, self.tip_cam.data.intrinsic_matrices.torch.to(f64), cam_pos, rot
 
     # ------------------------------------------------------------------
     # Estimated pipe pose

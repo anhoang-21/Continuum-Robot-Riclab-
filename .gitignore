@@ -8,3 +8,7 @@ task_vertical_pipe_isaaclab/models/
 task_vertical_pipe_isaaclab/videos/
 task_vertical_pipe_isaaclab/tests/data/
 task_vertical_pipe_isaaclab/data/
+task_vertical_pipe_isaaclab/assets/meshes/
+task_vertical_pipe_isaaclab/assets/meshes_stl/
+task_vertical_pipe_isaaclab/figures/
+task_vertical_pipe_isaaclab/tests/out/

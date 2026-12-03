@@ -36,7 +36,7 @@ sys.path.insert(0, TASK_DIR)
 from isaaclab.app import AppLauncher  # noqa: E402
 
 parser = argparse.ArgumentParser(description="DAgger: tip-camera student from the privileged PPO teacher")
-parser.add_argument("--teacher", type=str, default=os.path.join("models", "mujoco_ppo_vpipe_wide", "model.pt"))
+parser.add_argument("--teacher", type=str, default=os.path.join("models", "ppo_vpipe", "best_model.pt"))
 parser.add_argument("--run-name", type=str, default="student_vpipe")
 parser.add_argument("--num_envs", "--num-envs", dest="num_envs", type=int, default=32)
 parser.add_argument("--iterations", type=int, default=150)
@@ -57,6 +57,7 @@ parser.add_argument("--multi", action="store_true",
 parser.add_argument("--train-tube-prob", type=float, default=0.25,
                     help="--multi: chance that the target keeps the light-blue tube of the single-pipe task")
 parser.add_argument("--init", type=str, default="", help="start from this student checkpoint")
+parser.add_argument("--buffer-device", default="cuda:0", help="where the DAgger buffer lives (cuda: ~4 GB of uint8 images; cpu: RAM)")
 AppLauncher.add_app_launcher_args(parser)
 parser.set_defaults(device="cuda:0")
 if not any(a.startswith("--/app/vulkan") for a in sys.argv):
@@ -76,23 +77,25 @@ from vision_pipeline import load_actor  # noqa: E402
 
 
 class Buffer:
-    """Ring buffer on the CPU (uint8 images)."""
+    """Ring buffer (uint8 images), on the GPU by default (--buffer-device)."""
 
-    def __init__(self, size):
-        self.img = torch.zeros(size, 4, IMG, IMG, dtype=torch.uint8)
-        self.prop = torch.zeros(size, PROPRIO_DIM)
-        self.act = torch.zeros(size, 7)
+    def __init__(self, size, device="cpu"):
+        self.device = torch.device(device)
+        self.img = torch.zeros(size, 4, IMG, IMG, dtype=torch.uint8, device=self.device)
+        self.prop = torch.zeros(size, PROPRIO_DIM, device=self.device)
+        self.act = torch.zeros(size, 7, device=self.device)
         self.size, self.n, self.pos = size, 0, 0
 
     def add(self, img, prop, act):
         k = img.shape[0]
-        idx = (torch.arange(k) + self.pos) % self.size
-        self.img[idx], self.prop[idx], self.act[idx] = img.cpu(), prop.cpu(), act.cpu()
+        idx = (torch.arange(k, device=self.device) + self.pos) % self.size
+        self.img[idx] = img.to(self.device, torch.uint8)
+        self.prop[idx], self.act[idx] = prop.to(self.device), act.to(self.device)
         self.pos = (self.pos + k) % self.size
         self.n = min(self.n + k, self.size)
 
     def sample(self, k, device):
-        idx = torch.randint(0, self.n, (k,))
+        idx = torch.randint(0, self.n, (k,), device=self.device)
         return self.img[idx].to(device), self.prop[idx].to(device), self.act[idx].to(device)
 
 
@@ -121,11 +124,11 @@ def main():
     env = MultiPipeEnv(cfg) if args.multi else StudentPipeEnv(cfg)
     dev, n = env.device, env.num_envs
 
-    teacher = load_actor(os.path.join(TASK_DIR, args.teacher) if not os.path.isabs(args.teacher) else args.teacher)
+    teacher = load_actor(os.path.join(TASK_DIR, args.teacher) if not os.path.isabs(args.teacher) else args.teacher).to(dev)
     student = load_student(os.path.join(TASK_DIR, args.init) if args.init and not os.path.isabs(args.init) else args.init,
                            device=dev).train() if args.init else StudentPolicy().to(dev)
     opt = torch.optim.Adam(student.parameters(), lr=args.lr)
-    buf = Buffer(args.buffer)
+    buf = Buffer(args.buffer, args.buffer_device)
     out_dir = os.path.join(TASK_DIR, "models", args.run_name)
     os.makedirs(out_dir, exist_ok=True)
     writer = SummaryWriter(os.path.join(TASK_DIR, "logs", args.run_name))
@@ -142,7 +145,7 @@ def main():
         with torch.inference_mode():
             for _ in range(args.steps_per_iter):
                 img, prop = student_inputs(env)
-                a_t = teacher(TensorDict({"policy": obs["policy"].cpu()}, batch_size=[n])).clamp(-1.0, 1.0).to(dev)
+                a_t = teacher(TensorDict({"policy": obs["policy"]}, batch_size=[n], device=dev)).clamp(-1.0, 1.0)
                 a_s = student.act(img, prop)
                 use_t = torch.as_tensor(by_teacher, device=dev)[:, None]
                 act = torch.where(use_t, a_t, a_s)

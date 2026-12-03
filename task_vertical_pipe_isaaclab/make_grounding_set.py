@@ -43,7 +43,10 @@ app = AppLauncher(args).app
 
 from PIL import Image  # noqa: E402
 
+from multi_pipe import POSITION_TEMPLATES  # noqa: E402
 from multi_pipe_env import MultiPipeEnv, MultiPipeEnvCfg  # noqa: E402
+
+WHERE = {text: where for where, texts in POSITION_TEMPLATES.items() for text in texts}   # left / right / near / far
 
 
 def main():
@@ -72,7 +75,7 @@ def main():
             np.savez_compressed(os.path.join(args.out, f"{k:04d}_depth.npz"), depth=depth[i])
             index.write(json.dumps({"id": k, "instruction": sc.instruction, "kind": sc.kind, "target": sc.target,
                                     "colors": sc.colors, "pipe_xy": sc.pipe_xy.tolist(),
-                                    "z_top": sc.z_top.tolist()}) + "\n")
+                                    "z_top": sc.z_top.tolist(), "where": WHERE.get(sc.instruction, "")}) + "\n")
             k += 1
         env.reset_envs(range(env.num_envs))
         print(f"{k} scenes", flush=True)

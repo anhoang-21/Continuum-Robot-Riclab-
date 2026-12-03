@@ -34,7 +34,7 @@ sys.path.insert(0, TASK_DIR)
 from isaaclab.app import AppLauncher  # noqa: E402
 
 parser = argparse.ArgumentParser(description="Tip camera search + RL insertion through a vertical pipe")
-parser.add_argument("--checkpoint", type=str, default=os.path.join("models", "mujoco_ppo_vpipe_wide", "model.pt"))
+parser.add_argument("--checkpoint", type=str, default=os.path.join("models", "ppo_vpipe", "best_model.pt"))
 parser.add_argument("--pipe-mode", choices=["rig", "random", "both"], default="both")
 parser.add_argument("--episodes", type=int, default=20, help="episodes per pipe mode")
 parser.add_argument("--num_envs", "--num-envs", dest="num_envs", type=int, default=16)
@@ -54,6 +54,10 @@ parser.add_argument("--view", choices=["wide", "close"], default="wide",
                          "portrait, with a joint gauge; close = near the pipe")
 parser.add_argument("--output", type=str, default="")
 parser.add_argument("--hold", type=float, default=1.0, help="video: seconds to hold the end of each episode")
+parser.add_argument("--actuation", choices=["joint", "cable"], default="joint",
+                    help="cable: tendon-driven robot (6 lead screws, 12 cables, cable_vision.py); the same policy / "
+                         "student commands the bend, the screws follow the cable compensation law")
+parser.add_argument("--draw-cables", action="store_true", help="cable + --video: draw the 12 cables (brightness = tension)")
 AppLauncher.add_app_launcher_args(parser)
 parser.set_defaults(device="cuda:0")
 if not any(a.startswith("--/app/vulkan") for a in sys.argv):
@@ -61,12 +65,18 @@ if not any(a.startswith("--/app/vulkan") for a in sys.argv):
 args, _ = parser.parse_known_args()
 args.enable_cameras = True
 args.headless = True
-app = AppLauncher(args).app
+# Isaac Lab 3.0 AppLauncher has its own --video (MoviePy recorder): this script records its own MP4
+_launch_ns = argparse.Namespace(**{**vars(args), "video": False})
+app = AppLauncher(_launch_ns).app
+# the launcher resolves headless / enable_cameras in the namespace it gets: copy them back (keep our --video)
+args.__dict__.update({k: v for k, v in vars(_launch_ns).items() if k != "video"})
 
 import cv2  # noqa: E402
 
 import constants as C  # noqa: E402
 from pipe_runner import OUTCOMES  # noqa: E402
+from cable_vision import CableVisionPipeEnv, CableVisionPipeEnvCfg  # noqa: E402
+from isaac3_compat import RgbCamera, env_view  # noqa: E402
 from vision_env import VisionPipeEnv, VisionPipeEnvCfg  # noqa: E402
 from vision_pipeline import GIVE_UP, INSERT, PHASE_NAMES, SearchInsertController, load_actor  # noqa: E402
 from perception import collar_mask  # noqa: E402
@@ -83,7 +93,10 @@ GAUGE_H = VIEW_H - CAM_PANEL                # wide: joint gauge below the tip ca
 
 
 def make_env(modes, num_envs, render, meshes):
-    cfg = VisionPipeEnvCfg()
+    cable = args.actuation == "cable"
+    cfg = CableVisionPipeEnvCfg() if cable else VisionPipeEnvCfg()
+    if cable:
+        cfg.draw_cables = render and args.draw_cables
     cfg.scene.num_envs = num_envs
     cfg.pipe_modes = tuple(modes)
     cfg.max_episode_steps = args.max_steps
@@ -100,7 +113,14 @@ def make_env(modes, num_envs, render, meshes):
         cfg.viewer.resolution = res
         cfg.viewer.lookat = tuple(float(v) for v in lookat)
         cfg.viewer.eye = tuple(float(v) for v in eye)
-    return VisionPipeEnv(cfg, render_mode="rgb_array" if render else None)
+    return (CableVisionPipeEnv if cable else VisionPipeEnv)(cfg)
+
+
+SCENE_CAM = None                               # video: RgbCamera of the scene view (env.render() is gone in 3.0)
+
+
+def scene_image(env):
+    return SCENE_CAM.image(env.sim)
 
 
 # ---------------------------------------------------------------------------
@@ -158,8 +178,8 @@ def gauge_panel(env, ctrl, i):
     img = np.full((GAUGE_H, CAM_PANEL, 3), (26, 24, 20), dtype=np.uint8)
     font = cv2.FONT_HERSHEY_SIMPLEX
     j = env._jelev[0]
-    q = float(env.robot.data.joint_pos[i, j])
-    qd = float(env.robot.data.joint_vel[i, j])
+    q = float(env.robot.data.joint_pos.torch[i, j])
+    qd = float(env.robot.data.joint_vel.torch[i, j])
     cmd = float(env.elev_cmd[i])
     lo, hi = C.ELEV_RANGE
     cv2.putText(img, "PRISMATIC JOINT (elevator: lead screw lifts the whole robot + tower)", (14, 28), font, 0.5,
@@ -181,14 +201,15 @@ def gauge_panel(env, ctrl, i):
 
 
 def scene_panel(env, ctrl, i, ep, n_eps, step, finished):
-    frame = cv2.cvtColor(np.ascontiguousarray(env.render()), cv2.COLOR_RGB2BGR)
-    frame = cv2.resize(frame, (VIEW_W, VIEW_H))
+    frame = cv2.resize(scene_image(env), (VIEW_W, VIEW_H))
     font = cv2.FONT_HERSHEY_SIMPLEX
     overlay = frame.copy()
     cv2.rectangle(overlay, (10, 10), (650, 110), (18, 20, 26), -1)
     cv2.addWeighted(overlay, 0.72, frame, 0.28, 0, frame)
     info = env.info(i)
     title = "Tip camera search + image-based student policy (Isaac Sim)" if ctrl.student is not None         else "Tip camera search + PPO insertion (Isaac Sim)"
+    if args.actuation == "cable":
+        title += " | cable-driven"
     cv2.putText(frame, title, (20, 34), font, 0.55, (0, 230, 255), 1, cv2.LINE_AA)
     cv2.putText(frame, f"[{env.env_modes[i]}] episode {ep}/{n_eps}  step {step:4d}  t = {step * 0.02:5.2f} s",
                 (20, 60), font, 0.5, (230, 230, 230), 1, cv2.LINE_AA)
@@ -222,15 +243,19 @@ def run(actor, modes):
     env.auto_reset = False
     obs, _ = env.reset()
     ctrl.reset(range(n))
-    if video:                                   # the first viewport image comes out black
-        for _ in range(3):
-            env.render()
+    if video:
+        global SCENE_CAM
+        SCENE_CAM = RgbCamera("/World/VideoCamera", VIEW_W, VIEW_H)
+        SCENE_CAM.look(*env_view(env, 0))
+        for _ in range(3):                      # the first frames come out dark
+            scene_image(env)
     writer, out = None, ""
     if video:
-        tag = "student" if args.student else "vision"
+        tag = ("student" if args.student else "vision") + ("_cable" if args.actuation == "cable" else "")
         out = args.output or os.path.join(TASK_DIR, "videos", f"{tag}_{args.pipe_mode}_{args.view}.mp4")
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-        writer = cv2.VideoWriter(out, cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (VIEW_W + CAM_PANEL, VIEW_H))
+        from isaac3_compat import Mp4Writer  # opencv without ffmpeg in Isaac Sim 6
+        writer = Mp4Writer(out, 25.0, (VIEW_W + CAM_PANEL, VIEW_H))
     results = {m: [] for m in modes}
     steps = np.zeros(n, dtype=int)
     t0 = time.time()
@@ -238,7 +263,7 @@ def run(actor, modes):
     while any(len(results[m]) < args.episodes for m in modes):
         if video and len(results[modes[k]]) >= args.episodes:
             k += 1
-            env.viewport_camera_controller.set_view_env_index(k)
+            SCENE_CAM.look(*env_view(env, k))
         obs, _, _, _, extras = env.step(ctrl.step_actions(obs))
         steps += 1
         outcome = extras["done_info"]["outcome"].cpu().numpy()
@@ -277,6 +302,7 @@ def run(actor, modes):
 def report(results, wall):
     scene = "CAD meshes" if args.meshes or args.video else "colliders only"
     policy = f"student {args.student}" if args.student else f"PPO, obs source {args.obs_source}"
+    policy += f" | {args.actuation} actuation"
     print(f"\n=== insertion: {policy} | {scene} | depth noise {args.depth_noise * 1000:.1f} mm | "
           f"rgb noise {args.rgb_noise:.2f} | {wall:.0f} s ===")
     for mode, res in results.items():
@@ -309,7 +335,7 @@ def main():
         print(f"checkpoint not found: {path}")
         return
     print(f"Model: {path} | scene: {args.pipe_mode} | obs source: {args.obs_source}")
-    actor = load_actor(path)
+    actor = load_actor(path).to(args.device)
     modes = ["rig", "random"] if args.pipe_mode == "both" else [args.pipe_mode]
     with torch.inference_mode():
         run(actor, modes)

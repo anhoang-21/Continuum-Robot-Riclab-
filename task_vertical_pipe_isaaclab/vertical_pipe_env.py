@@ -36,19 +36,24 @@ from isaaclab.actuators import ImplicitActuatorCfg
 from isaaclab.assets import Articulation, ArticulationCfg, AssetBaseCfg, RigidObject, RigidObjectCfg
 from isaaclab.envs import DirectRLEnv, DirectRLEnvCfg, ViewerCfg
 from isaaclab.scene import InteractiveSceneCfg
-from isaaclab.sim import PhysxCfg, SimulationCfg
+from isaaclab.sim import SimulationCfg
 from isaaclab.utils import configclass
 from isaaclab.utils.math import matrix_from_quat
+from isaaclab_physx.physics import PhysxCfg
 
 import constants as C
 import mdp
 from kinematics import ContinuumKinematics
 from reset_logic import ResetSampler
 
+# Isaac Lab 3.0 notes (port from 2.3):
+#  * quaternions are (x, y, z, w); identity = (0, 0, 0, 1)
+#  * asset data properties are ProxyArray -> use `.torch`
+#  * the MJCF importer (mujoco-usd-converter) writes <usd_dir>/<name>/<name>.usda with nested rigid bodies
 USD_DIR = os.path.join(C.GENERATED_DIR, "usd")
 ROBOT_USD = {
-    "physics": os.path.join(USD_DIR, "continuum_physics", "continuum_physics.usd"),
-    "visual": os.path.join(USD_DIR, "continuum_visual", "continuum_visual.usd"),
+    "physics": os.path.join(USD_DIR, "continuum_physics", "continuum_physics", "continuum_physics.usda"),
+    "visual": os.path.join(USD_DIR, "continuum_visual", "continuum_visual", "continuum_visual.usda"),
 }
 PIPE_USD = {mode: os.path.join(USD_DIR, f"pipe_{mode}.usd") for mode in C.PIPE_MODES}
 SEG_NAMES = [f"Seg{i}" for i in range(1, 16)]
@@ -77,18 +82,18 @@ class VerticalPipeSceneCfg(InteractiveSceneCfg):
             ),
             collision_props=sim_utils.CollisionPropertiesCfg(contact_offset=CONTACT_OFFSET, rest_offset=REST_OFFSET),
         ),
-        init_state=ArticulationCfg.InitialStateCfg(pos=(0.0, 0.0, 0.0), rot=(1.0, 0.0, 0.0, 0.0),
+        init_state=ArticulationCfg.InitialStateCfg(pos=(0.0, 0.0, 0.0), rot=(0.0, 0.0, 0.0, 1.0),
                                                    joint_pos={".*": 0.0}, joint_vel={".*": 0.0}),
         actuators={
             # MuJoCo: force = kp (ctrl - q) - kv qdot, plus passive joint damping 0.5 -> drive damping kv + 0.5
             "bend": ImplicitActuatorCfg(
                 joint_names_expr=["Seg.*_[xy]"], stiffness=C.BEND_KP, damping=C.BEND_KV + C.JOINT_DAMPING,
-                effort_limit_sim=C.BEND_FORCE_LIMIT, velocity_limit_sim=1.0e4,
+                joint_effort_limit=C.BEND_FORCE_LIMIT, joint_velocity_limit=1.0e4,
                 armature=C.JOINT_ARMATURE, friction=0.0,
             ),
             "elevator": ImplicitActuatorCfg(
                 joint_names_expr=["Elevator_Joint"], stiffness=C.ELEV_KP, damping=C.ELEV_KV + C.JOINT_DAMPING,
-                effort_limit_sim=C.ELEV_FORCE_LIMIT, velocity_limit_sim=1.0e4,
+                joint_effort_limit=C.ELEV_FORCE_LIMIT, joint_velocity_limit=1.0e4,
                 armature=C.JOINT_ARMATURE, friction=0.0,
             ),
         },
@@ -108,7 +113,7 @@ class VerticalPipeSceneCfg(InteractiveSceneCfg):
         prim_path="/World/light", spawn=sim_utils.DomeLightCfg(intensity=900.0, color=(0.8, 0.82, 0.86)))
     sun: AssetBaseCfg = AssetBaseCfg(
         prim_path="/World/sun", spawn=sim_utils.DistantLightCfg(intensity=1500.0, color=(1.0, 0.97, 0.92), angle=2.0),
-        init_state=AssetBaseCfg.InitialStateCfg(rot=(0.8660254, 0.25, 0.0, 0.4330127)))
+        init_state=AssetBaseCfg.InitialStateCfg(rot=(0.25, 0.0, 0.4330127, 0.8660254)))   # (x, y, z, w)
 
 
 @configclass
@@ -143,7 +148,7 @@ class VerticalPipeEnvCfg(DirectRLEnvCfg):
         gravity=(0.0, 0.0, 0.0),
         physics_material=sim_utils.RigidBodyMaterialCfg(
             static_friction=C.CONTACT_FRICTION, dynamic_friction=C.CONTACT_FRICTION, restitution=0.0),
-        physx=PhysxCfg(solver_type=1, enable_stabilization=False),
+        physics=PhysxCfg(solver_type=1, enable_stabilization=False),
     )
     scene: VerticalPipeSceneCfg = VerticalPipeSceneCfg(num_envs=16, env_spacing=2.0, replicate_physics=False)
     viewer: ViewerCfg = ViewerCfg(eye=(0.56, -0.33, 0.80), lookat=(0.09, 0.21, 0.58), origin_type="env", env_index=0)
@@ -159,6 +164,10 @@ class VerticalPipeEnvCfg(DirectRLEnvCfg):
                 raise ValueError(f"pipe mode must be one of {C.PIPE_MODES}, got {mode!r}")
         self.episode_length_s = self.max_episode_steps * C.SIM_DT * C.N_SUBSTEPS
         self.scene.pipe.spawn.usd_path = [PIPE_USD[m] for m in self.pipe_modes]
+        if self.visual and not os.path.exists(ROBOT_USD["visual"]):
+            # the CAD meshes (.obj) are not in the repo: convert_mjcf_to_usd.py --mesh-dir <folder with the .obj files>
+            print(f"[WARN] {ROBOT_USD['visual']} not found - showing the collision cylinders instead of the CAD meshes")
+            self.visual = False
         self.scene.robot.spawn.usd_path = ROBOT_USD["visual" if self.visual else "physics"]
 
 
@@ -173,6 +182,7 @@ class VerticalPipeEnv(DirectRLEnv):
         cfg.sync()
         super().__init__(cfg, render_mode, **kwargs)
         n, dev, f64 = self.num_envs, self.device, torch.float64
+        self._all_ids = torch.arange(n, dtype=torch.long, device=dev)   # robot._ALL_INDICES is a warp array in 3.0
 
         # joint / body indices in PhysX order
         self._jx = self.robot.find_joints([f"Seg{i}_x" for i in range(1, 16)], preserve_order=True)[0]
@@ -218,7 +228,7 @@ class VerticalPipeEnv(DirectRLEnv):
         self.is_success = torch.zeros(n, dtype=torch.bool, device=dev)
         self.failure = torch.zeros(n, dtype=torch.long, device=dev)
         self.last_obs = torch.zeros(n, mdp.OBS_DIM, device=dev)
-        self._write_root(self.robot._ALL_INDICES)
+        self._write_root(self._all_ids)
 
     # ------------------------------------------------------------------
     # Scene
@@ -226,19 +236,33 @@ class VerticalPipeEnv(DirectRLEnv):
     def _setup_scene(self):
         self.robot: Articulation = self.scene["robot"]
         self.pipe: RigidObject = self.scene["pipe"]
-        # The importer's fixed joint (world -> base_link) stores its world anchor at the origin. With
-        # replicate_physics=False every env is parsed on its own, so PhysX would snap all robots to the
-        # world origin: move each env's anchor to that env's origin before the physics starts.
-        from pxr import Gf, UsdPhysics
+        # The importer's fixed joint (-> base_link) anchors the robot. If its body0 is the world (no target),
+        # the anchor is a world position: with replicate_physics=False every env is parsed on its own, so
+        # PhysX would snap all robots to the world origin -> move each env's anchor to that env's origin.
+        # (Isaac Sim 6 importer: body0 = the robot's root Xform, which already sits at the env origin.)
+        from pxr import Gf, Usd, UsdPhysics
 
         stage = self.sim.stage
         origins = self.scene.env_origins.cpu().numpy()
+        self._seg_rel_paths = None
         for i, env_path in enumerate(self.scene.env_prim_paths):
-            joint = UsdPhysics.Joint.Get(stage, f"{env_path}/Robot/joints/rootJoint_base_link")
-            if not joint:
-                raise RuntimeError(f"fixed root joint not found in {env_path}/Robot")
-            joint.GetLocalPos0Attr().Set(Gf.Vec3f(*[float(v) for v in origins[i]]))
-            joint.GetLocalRot0Attr().Set(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
+            robot_path = f"{env_path}/Robot"
+            joint = None
+            for prim in Usd.PrimRange(stage.GetPrimAtPath(robot_path)):
+                if prim.IsA(UsdPhysics.FixedJoint):
+                    j = UsdPhysics.Joint(prim)
+                    if any(str(t).endswith("/base_link") for t in j.GetBody1Rel().GetTargets()):
+                        joint = j
+                if i == 0 and prim.GetName() in SEG_NAMES and prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                    self._seg_rel_paths = self._seg_rel_paths or {}
+                    self._seg_rel_paths[prim.GetName()] = str(prim.GetPath())[len(robot_path) + 1:]
+            if joint is None:
+                raise RuntimeError(f"fixed root joint (-> base_link) not found in {robot_path}")
+            if not joint.GetBody0Rel().GetTargets():
+                joint.GetLocalPos0Attr().Set(Gf.Vec3f(*[float(v) for v in origins[i]]))
+                joint.GetLocalRot0Attr().Set(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
+        if not self._seg_rel_paths or len(self._seg_rel_paths) != len(SEG_NAMES):
+            raise RuntimeError(f"segment bodies not found under the robot prim: {self._seg_rel_paths}")
 
     # prims (under each env) whose contacts with the robot are measured
     CONTACT_BODIES = ("Pipe",)
@@ -249,10 +273,10 @@ class VerticalPipeEnv(DirectRLEnv):
         env (CONTACT_BODIES; one sensor pattern per segment, each paired with the same filter patterns).
         The env of every sensor row is read from its prim path.
         """
-        from isaacsim.core.simulation_manager import SimulationManager
+        from isaaclab_physx.physics import PhysxManager as SimulationManager
 
-        ns = self.scene.env_regex_ns.replace(".*", "*")
-        patterns = [f"{ns}/Robot/base_link/{name}" for name in SEG_NAMES]
+        ns = self.scene.env_regex_ns.replace("[^/]+", "*").replace(".*", "*")   # 3.0: "env_[^/]+", 2.x: "env_.*"
+        patterns = [f"{ns}/Robot/{self._seg_rel_paths[name]}" for name in SEG_NAMES]
         filters = [[f"{ns}/{body}" for body in self.CONTACT_BODIES] for _ in SEG_NAMES]
         view = SimulationManager.get_physics_sim_view().create_rigid_contact_view(
             patterns, filter_patterns=filters, max_contact_data_count=64 * len(SEG_NAMES) * self.num_envs)
@@ -280,7 +304,11 @@ class VerticalPipeEnv(DirectRLEnv):
     def _pipe_contacts(self):
         """Robot-pipe contact points of the last physics step -> (#inner-wall contacts, rim/outside hit)."""
         n = self.num_envs
-        _, points, _, separations, counts, starts = self._contact_view.get_contact_data(dt=self.physics_dt)
+        import warp as wp
+
+        data = self._contact_view.get_contact_data(dt=self.physics_dt)
+        # Isaac Sim 6 tensor views return warp arrays (Isaac Sim 5: torch tensors)
+        _, points, _, separations, counts, starts = (wp.to_torch(a) if isinstance(a, wp.array) else a for a in data)
         counts, starts = counts.view(-1).long(), starts.view(-1).long()
         total = int(counts.sum())
         if total == 0:
@@ -299,8 +327,8 @@ class VerticalPipeEnv(DirectRLEnv):
         # if it lies on the current collision cylinder of its segment (fresh points: within 1.03 mm of
         # max(separation, 0), measured over 4e5 points).
         body = self._seg_body_ids[seg]
-        local = torch.einsum("nji,nj->ni", matrix_from_quat(self.robot.data.body_link_quat_w[env_ids, body]),
-                             pts_w - self.robot.data.body_link_pos_w[env_ids, body])
+        local = torch.einsum("nji,nj->ni", matrix_from_quat(self.robot.data.body_link_quat_w.torch[env_ids, body]),
+                             pts_w - self.robot.data.body_link_pos_w.torch[env_ids, body])
         rho = torch.linalg.norm(local[:, :2], dim=1)
         dz = torch.clamp(torch.maximum(self._col_z0[seg] - local[:, 2], local[:, 2] - self._col_z1[seg]), min=0.0)
         dr = torch.clamp(rho - self._col_r[seg], min=0.0)
@@ -323,8 +351,8 @@ class VerticalPipeEnv(DirectRLEnv):
 
     def _measure(self, no_contact_ids=None):
         f64 = torch.float64
-        pos = self.robot.data.body_link_pos_w[:, self._seg_ids].to(f64) - self.scene.env_origins.to(f64)[:, None]
-        rot = matrix_from_quat(self.robot.data.body_link_quat_w[:, self._tip_body].to(f64))
+        pos = self.robot.data.body_link_pos_w.torch[:, self._seg_ids].to(f64) - self.scene.env_origins.to(f64)[:, None]
+        rot = matrix_from_quat(self.robot.data.body_link_quat_w.torch[:, self._tip_body].to(f64))
         n_inner, outer = self._pipe_contacts()
         if no_contact_ids is not None:
             n_inner[no_contact_ids] = 0
@@ -359,20 +387,22 @@ class VerticalPipeEnv(DirectRLEnv):
         reset_env_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
         if len(reset_env_ids) > 0 and self.auto_reset:
             self._reset_idx(reset_env_ids)
-            if self.sim.has_rtx_sensors() and self.cfg.num_rerenders_on_reset > 0:
+            if self.sim.is_rendering and self.has_rtx_sensors and self.cfg.num_rerenders_on_reset > 0:
                 for _ in range(self.cfg.num_rerenders_on_reset):
                     self.sim.render()
+        for recorder in getattr(self, "video_recorders", []):
+            recorder.step()
         self.obs_buf = self._get_observations()
         return self.obs_buf, self.reward_buf, self.reset_terminated, self.reset_time_outs, self.extras
 
     def _simulate(self):
         """The `decimation` physics steps of one env step (the cable env applies its cable forces in here)."""
-        is_rendering = self.sim.has_gui() or self.sim.has_rtx_sensors()
+        is_rendering = self.sim.is_rendering
         for _ in range(self.cfg.decimation):
             self._sim_step_counter += 1
             self.sim.step(render=False)
             if self._sim_step_counter % self.cfg.sim.render_interval == 0 and is_rendering:
-                self.sim.render()
+                self.sim.render(skip_app_pumping=not self.render_enabled)
         self.scene.update(dt=self.step_dt)
 
     # False: finished envs keep their final pose until reset_envs() (viewer / video show the end of an episode)
@@ -396,8 +426,11 @@ class VerticalPipeEnv(DirectRLEnv):
         self._targets[:, self._jy] = jy.float()
         self._targets[:, self._jelev[0]] = self.elev_cmd.float()
 
+    def _set_position_targets(self, targets, env_ids=None):
+        self.robot.actuators.target_command.set_position_index(value=targets, env_ids=env_ids)
+
     def _apply_action(self):
-        self.robot.set_joint_position_target(self._targets)
+        self._set_position_targets(self._targets)
 
     def _get_dones(self):
         self._in_get_dones = True
@@ -407,7 +440,7 @@ class VerticalPipeEnv(DirectRLEnv):
         self.max_depth = torch.maximum(self.max_depth, meas["depth"])
         self.contact_steps += (meas["n_inner"] > 0).long()
 
-        q, qd = self.robot.data.joint_pos, self.robot.data.joint_vel
+        q, qd = self.robot.data.joint_pos.torch, self.robot.data.joint_vel.torch
         unstable = (~torch.isfinite(q).all(dim=1)) | (~torch.isfinite(qd).all(dim=1)) \
             | (qd.abs() > self.cfg.unstable_joint_vel).any(dim=1)
         reward, pot, terminated, success, failure = mdp.step_reward(
@@ -445,7 +478,7 @@ class VerticalPipeEnv(DirectRLEnv):
 
     def _reset_idx(self, env_ids):
         if env_ids is None:
-            env_ids = self.robot._ALL_INDICES
+            env_ids = self._all_ids
         super()._reset_idx(env_ids)
         ids = env_ids.tolist() if isinstance(env_ids, torch.Tensor) else list(env_ids)
         k = len(ids)
@@ -490,9 +523,9 @@ class VerticalPipeEnv(DirectRLEnv):
         """
         root = torch.zeros(len(idx), 7, device=self.device)
         root[:, :3] = self.scene.env_origins[idx]
-        root[:, 3] = 1.0
-        self.robot.write_root_pose_to_sim(root, env_ids=idx)
-        self.robot.write_root_velocity_to_sim(torch.zeros(len(idx), 6, device=self.device), env_ids=idx)
+        root[:, 6] = 1.0                                   # quaternion (x, y, z, w)
+        self.robot.write_root_pose_to_sim_index(root_pose=root, env_ids=idx)
+        self.robot.write_root_velocity_to_sim_index(root_velocity=torch.zeros(len(idx), 6, device=self.device), env_ids=idx)
 
     def _write_state(self, idx):
         """Robot joints (at rest, targets = commands) and pipe pose of the given envs."""
@@ -500,14 +533,14 @@ class VerticalPipeEnv(DirectRLEnv):
         qpos = self.kin.qpos_from(self.bend_cmd[idx].cpu().numpy(), self.elev_cmd[idx].cpu().numpy())
         joint_pos = torch.zeros(len(idx), self.robot.num_joints, device=self.device)
         joint_pos[:, self._q_to_joint] = torch.as_tensor(qpos, dtype=torch.float32, device=self.device)
-        self.robot.write_joint_state_to_sim(joint_pos, torch.zeros_like(joint_pos), env_ids=idx)
+        self.robot.write_joint_state_to_sim_index(position=joint_pos, velocity=torch.zeros_like(joint_pos), env_ids=idx)
         self._write_targets()
-        self.robot.set_joint_position_target(self._targets[idx], env_ids=idx)
+        self._set_position_targets(self._targets[idx], env_ids=idx)
         pose = torch.zeros(len(idx), 7, device=self.device)
         pose[:, :2] = (self.pipe_xy[idx] + self.scene.env_origins[idx, :2].to(torch.float64)).float()
         pose[:, 2] = (self.z_top[idx] + self.scene.env_origins[idx, 2].to(torch.float64)).float()
-        pose[:, 3] = 1.0
-        self.pipe.write_root_pose_to_sim(pose, env_ids=idx)
+        pose[:, 6] = 1.0                                   # quaternion (x, y, z, w)
+        self.pipe.write_root_pose_to_sim_index(root_pose=pose, env_ids=idx)
 
     # ------------------------------------------------------------------
     # Evaluation support: run evaluation episodes on the same sim, then put
@@ -518,8 +551,8 @@ class VerticalPipeEnv(DirectRLEnv):
 
     def snapshot(self):
         snap = {k: getattr(self, k).clone() for k in self._STATE_KEYS}
-        snap["joint_pos"] = self.robot.data.joint_pos.clone()
-        snap["joint_vel"] = self.robot.data.joint_vel.clone()
+        snap["joint_pos"] = self.robot.data.joint_pos.torch.clone()
+        snap["joint_vel"] = self.robot.data.joint_vel.torch.clone()
         snap["meas"] = {k: v.clone() for k, v in self._meas.items()}
         snap["rngs"] = [copy.deepcopy(r.bit_generator.state) for r in self._rngs]
         snap["assist_prob"] = self.assist_prob
@@ -532,16 +565,16 @@ class VerticalPipeEnv(DirectRLEnv):
         for r, state in zip(self._rngs, snap["rngs"]):
             r.bit_generator.state = state
         self.assist_prob = snap["assist_prob"]
-        idx = self.robot._ALL_INDICES
+        idx = self._all_ids
         self._write_root(idx)
-        self.robot.write_joint_state_to_sim(snap["joint_pos"], snap["joint_vel"], env_ids=idx)
+        self.robot.write_joint_state_to_sim_index(position=snap["joint_pos"], velocity=snap["joint_vel"], env_ids=idx)
         self._write_targets()
-        self.robot.set_joint_position_target(self._targets)
+        self._set_position_targets(self._targets)
         pose = torch.zeros(self.num_envs, 7, device=self.device)
         pose[:, :2] = (self.pipe_xy + self.scene.env_origins[:, :2].to(torch.float64)).float()
         pose[:, 2] = (self.z_top + self.scene.env_origins[:, 2].to(torch.float64)).float()
-        pose[:, 3] = 1.0
-        self.pipe.write_root_pose_to_sim(pose, env_ids=idx)
+        pose[:, 6] = 1.0
+        self.pipe.write_root_pose_to_sim_index(root_pose=pose, env_ids=idx)
         self.scene.write_data_to_sim()
 
     def set_eval(self, enabled: bool):
@@ -562,7 +595,7 @@ class VerticalPipeEnv(DirectRLEnv):
         theta = torch.linalg.norm(self.bend_cmd[i], dim=1).cpu().numpy()
         phi = np.mod(np.arctan2(self.bend_cmd[i, :, 1].cpu().numpy(), self.bend_cmd[i, :, 0].cpu().numpy()), 2 * np.pi)
         kappa = theta / C.SECTION_LENGTHS
-        elev = float(self.robot.data.joint_pos[i, self._jelev[0]])
+        elev = float(self.robot.data.joint_pos.torch[i, self._jelev[0]])
         return {
             "is_success": bool(self.is_success[i]),
             "failure": C.FAILURE_NAMES[int(self.failure[i])],

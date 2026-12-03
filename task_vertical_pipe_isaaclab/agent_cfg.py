@@ -26,11 +26,14 @@ BATCH_SIZE = 1024
 
 
 def make_agent_cfg(n_envs: int, total_timesteps: int, gamma: float = 0.99, seed: int = 0,
-                   lr_initial: float = 3e-4, lr_final: float = 1e-5) -> dict:
-    rollout = N_STEPS * n_envs
+                   lr_initial: float = 3e-4, lr_final: float = 1e-5, steps_per_env: int = N_STEPS,
+                   batch_size: int = BATCH_SIZE) -> dict:
+    """steps_per_env / batch_size: many parallel envs (e.g. 512) use short rollouts (32 steps) with the same
+    minibatch size and epochs, i.e. the same number of gradient steps per sample as the SB3 setup."""
+    rollout = steps_per_env * n_envs
     return {
         "seed": seed,
-        "num_steps_per_env": N_STEPS,
+        "num_steps_per_env": steps_per_env,
         "save_interval": 10 ** 9,                # checkpoints are written by PipeRunner (every 200k steps)
         "check_for_nan": True,
         "logger": "tensorboard",
@@ -51,7 +54,7 @@ def make_agent_cfg(n_envs: int, total_timesteps: int, gamma: float = 0.99, seed:
         "algorithm": {
             "class_name": "ppo_sb3:SB3PPO",
             "num_learning_epochs": 10,
-            "num_mini_batches": max(1, rollout // BATCH_SIZE),
+            "num_mini_batches": max(1, rollout // batch_size),
             "clip_param": 0.2,
             "gamma": gamma,
             "lam": 0.95,
@@ -69,6 +72,6 @@ def make_agent_cfg(n_envs: int, total_timesteps: int, gamma: float = 0.99, seed:
     }
 
 
-def num_iterations(total_timesteps: int, n_envs: int) -> int:
+def num_iterations(total_timesteps: int, n_envs: int, steps_per_env: int = N_STEPS) -> int:
     """SB3 keeps collecting rollouts while num_timesteps < total_timesteps."""
-    return math.ceil(total_timesteps / (N_STEPS * n_envs))
+    return math.ceil(total_timesteps / (steps_per_env * n_envs))
