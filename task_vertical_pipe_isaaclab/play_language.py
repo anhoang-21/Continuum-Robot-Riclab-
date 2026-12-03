@@ -71,6 +71,8 @@ args, _ = parser.parse_known_args()
 args.interactive = args.interactive or args.ui
 args.enable_cameras = True
 args.headless = getattr(args, "headless", False) or not args.interactive   # Isaac Lab 3.0: --headless is optional
+if args.interactive and not getattr(args, "visualizer", None):
+    args.visualizer = ["kit"]                             # Isaac Lab 3.0 opens the window only with --viz kit
 # Isaac Lab 3.0 AppLauncher has its own --video (MoviePy recorder): this script records its own MP4
 _launch_ns = argparse.Namespace(**{**vars(args), "video": False})
 app = AppLauncher(_launch_ns).app
@@ -242,6 +244,7 @@ def interactive():
         for _ in range(10):                               # render the new scene before asking
             obs, *_ = env.step(zero)
         ctrl.reset([0])
+        focus_env(env, 0)                                 # again: the Kit visualizer sets its own view when it starts
         sc = env.scenes[0]
         colors = [sc.colors[j] for j in np.argsort(sc.image_x)]
         if panel is not None:

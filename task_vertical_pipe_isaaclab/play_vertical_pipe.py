@@ -64,6 +64,8 @@ args, _ = parser.parse_known_args()
 if args.video:
     args.enable_cameras = True
     args.headless = True
+if not args.video and not getattr(args, "headless", False) and not getattr(args, "visualizer", None):
+    args.visualizer = ["kit"]                             # Isaac Lab 3.0 opens the window only with --viz kit
 # Isaac Lab 3.0 AppLauncher has its own --video (MoviePy recorder): this script records its own MP4
 _launch_ns = argparse.Namespace(**{**vars(args), "video": False})
 app = AppLauncher(_launch_ns).app
