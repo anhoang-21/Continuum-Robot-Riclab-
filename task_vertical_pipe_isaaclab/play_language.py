@@ -42,7 +42,12 @@ parser.add_argument("--episodes", type=int, default=100)
 parser.add_argument("--num_envs", "--num-envs", dest="num_envs", type=int, default=8)
 parser.add_argument("--seed", type=int, default=7000)
 parser.add_argument("--vlm-device", default="cuda", help="where the VLM runs when loaded in this process")
-parser.add_argument("--vlm-model", default="2b", help="2b | 4b (when loaded in this process)")
+parser.add_argument("--vlm-model", default="4b", help="4b (default) | 2b | a Hugging Face id (when loaded in this process)")
+parser.add_argument("--no-color-hints", action="store_true",
+                    help="som: do not give the VLM the body colour measured in the overview image")
+parser.add_argument("--grounding", choices=["som", "box"], default="som",
+                    help="som: pipes located with the overview RGB-D camera, numbered, the VLM picks a number (with "
+                         "their measured left-right order and distance) | box: the VLM draws a box (original method)")
 parser.add_argument("--vlm-url", default="", help="use a vlm.py --serve server, e.g. http://127.0.0.1:8765/ground")
 parser.add_argument("--p-position", type=float, default=0.5, help="share of position instructions")
 parser.add_argument("--video", action="store_true")
@@ -54,6 +59,10 @@ parser.add_argument("--view", choices=["close", "wide"], default="close",
                     help="video scene view: close = near the pipes (as play_vision.py --view close), wide = whole rig")
 parser.add_argument("--output", type=str, default="")
 parser.add_argument("--hold", type=float, default=1.0)
+parser.add_argument("--actuation", choices=["joint", "cable"], default="joint",
+                    help="cable: tendon-driven robot (6 lead screws, 12 cables, cable_vision.py); the student commands "
+                         "the bend, the screws follow the cable compensation law")
+parser.add_argument("--draw-cables", action="store_true", help="cable + --video / --interactive: draw the 12 cables")
 AppLauncher.add_app_launcher_args(parser)
 parser.set_defaults(device="cuda:0")
 if not any(a.startswith("--/app/vulkan") for a in sys.argv):
@@ -61,13 +70,19 @@ if not any(a.startswith("--/app/vulkan") for a in sys.argv):
 args, _ = parser.parse_known_args()
 args.interactive = args.interactive or args.ui
 args.enable_cameras = True
-args.headless = args.headless or not args.interactive
-app = AppLauncher(args).app
+args.headless = getattr(args, "headless", False) or not args.interactive   # Isaac Lab 3.0: --headless is optional
+# Isaac Lab 3.0 AppLauncher has its own --video (MoviePy recorder): this script records its own MP4
+_launch_ns = argparse.Namespace(**{**vars(args), "video": False})
+app = AppLauncher(_launch_ns).app
+# the launcher resolves headless / enable_cameras in the namespace it gets: copy them back (keep our --video)
+args.__dict__.update({k: v for k, v in vars(_launch_ns).items() if k != "video"})
 
 import cv2  # noqa: E402
 
 import constants as C  # noqa: E402
 from language_pipeline import LOCATE, PHASE_NAMES, LanguageInsertController  # noqa: E402
+from cable_vision import CableMultiPipeEnv, CableMultiPipeEnvCfg  # noqa: E402
+from isaac3_compat import RgbCamera, env_view, focus_env  # noqa: E402
 from multi_pipe_env import MultiPipeEnv, MultiPipeEnvCfg  # noqa: E402
 from pipe_runner import OUTCOMES  # noqa: E402
 from student_policy import load_student  # noqa: E402
@@ -83,32 +98,41 @@ FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 
 def make_env(n, render):
-    cfg = MultiPipeEnvCfg()
+    cable = args.actuation == "cable"
+    cfg = CableMultiPipeEnvCfg() if cable else MultiPipeEnvCfg()
+    if cable:
+        cfg.draw_cables = (render or args.interactive) and args.draw_cables
     cfg.scene.num_envs = n
     cfg.seed = args.seed
     cfg.p_position = args.p_position
     cfg.sim.device = args.device
     if render or args.interactive:
         cfg.viewer.resolution, cfg.viewer.lookat, cfg.viewer.eye = VIEW
-    return MultiPipeEnv(cfg, render_mode="rgb_array" if render else None)
+    return (CableMultiPipeEnv if cable else MultiPipeEnv)(cfg)
+
+
+SCENE_CAM = None                                          # video: RgbCamera (env.render() is gone in Isaac Lab 3.0)
 
 
 def make_ground_fn():
     if args.vlm_url:
-        from vlm import ground_http
+        from vlm import ask_http, ground_http
 
+        if args.grounding == "som":
+            return lambda img, prompt: ask_http(img, prompt, url=args.vlm_url)
         return lambda img, text: ground_http(img, text, url=args.vlm_url)
     from vlm import QwenGrounder
 
     g = QwenGrounder(args.vlm_model, device=args.vlm_device)
-    print(f"VLM loaded in {g.load_s:.1f} s on {args.vlm_device}")
-    return g.ground
+    print(f"VLM {g.model_id} loaded in {g.load_s:.1f} s on {args.vlm_device}")
+    return g.ask if args.grounding == "som" else g.ground
 
 
 # ---------------------------------------------------------------------------
 def overview_panel(env, ctrl, i):
     rgb, _, K, eye, rot = env.overview_camera()
-    img = cv2.cvtColor((rgb[i].cpu().numpy() * 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+    src = ctrl.marked[i] if ctrl.marked[i] is not None else (rgb[i].cpu().numpy() * 255).astype(np.uint8)
+    img = cv2.cvtColor(src, cv2.COLOR_RGB2BGR)
     s = PANEL_W / img.shape[1]
     img = cv2.resize(img, (PANEL_W, int(img.shape[0] * s)))
     if ctrl.box[i] is not None:
@@ -123,7 +147,8 @@ def overview_panel(env, ctrl, i):
         pix = (env.overview.project(ring) * s).astype(np.int32)
         cv2.polylines(img, [pix], True, (0, 255, 0), 2, cv2.LINE_AA)
     cv2.rectangle(img, (0, 0), (PANEL_W, 78), (18, 20, 26), -1)
-    cv2.putText(img, f"OVERVIEW CAMERA  +  Qwen3-VL-{args.vlm_model.upper()} (local)", (14, 26), FONT, 0.6, (0, 230, 255), 1, cv2.LINE_AA)
+    cv2.putText(img, f"OVERVIEW CAMERA  +  Qwen3-VL-{args.vlm_model.upper()} (local, {args.grounding})", (14, 26), FONT, 0.6,
+                (0, 230, 255), 1, cv2.LINE_AA)
     cv2.putText(img, f'"{env.scenes[i].instruction}"', (14, 60), FONT, 0.75 if PANEL_W >= 720 else 0.62, (255, 255, 255), 2, cv2.LINE_AA)
     return img
 
@@ -142,11 +167,11 @@ def tip_and_info_panel(env, ctrl, i, h, result):
     info = np.full((h, PANEL_W - h, 3), (26, 24, 20), dtype=np.uint8)
     compact = h < 300                                     # close view: one "key: value" line each
     lines = [("phase", PHASE_NAMES[ctrl.phase[i]]),
-             ("VLM box (0-1000)", _short_answer(ctrl.answer[i])),
+             ("VLM box (0-1000)" if args.grounding == "box" else "VLM answer (pipe no.)", _short_answer(ctrl.answer[i])),
              ("VLM time", f"{ctrl.vlm_seconds[i]:.1f} s" if ctrl.answer[i] else "-"),
              ("grounding", {"right": "correct pipe", "wrong": "WRONG pipe", "none": "no box", "": "-"}[ctrl.grounding[i]]),
              ("insertion", "image-based student"),
-             ("elevator", f"{float(env.robot.data.joint_pos[i, env._jelev[0]]) * 1000:+.0f} mm")]
+             ("elevator", f"{float(env.robot.data.joint_pos.torch[i, env._jelev[0]]) * 1000:+.0f} mm")]
     y = 26 if compact else 36
     for k, v in lines:
         if compact:
@@ -166,12 +191,12 @@ def tip_and_info_panel(env, ctrl, i, h, result):
 
 
 def frame(env, ctrl, i, ep, n_eps, step, result):
-    scene = cv2.cvtColor(np.ascontiguousarray(env.render()), cv2.COLOR_RGB2BGR)
-    scene = cv2.resize(scene, VIEW[0])
+    scene = cv2.resize(SCENE_CAM.image(env.sim), VIEW[0])
     overlay = scene.copy()
     cv2.rectangle(overlay, (10, 10), (650, 84), (18, 20, 26), -1)
     cv2.addWeighted(overlay, 0.72, scene, 0.28, 0, scene)
-    cv2.putText(scene, "Stage 5: instruction -> local VLM -> visuomotor policy", (20, 36), FONT, 0.55,
+    title = "Stage 5: instruction -> local VLM -> visuomotor policy" + (" | cable-driven" if args.actuation == "cable" else "")
+    cv2.putText(scene, title, (20, 36), FONT, 0.55,
                 (0, 230, 255), 1, cv2.LINE_AA)
     cv2.putText(scene, f"episode {ep}/{n_eps}  step {step:4d}  t = {step * 0.02:5.2f} s", (20, 64), FONT, 0.5,
                 (230, 230, 230), 1, cv2.LINE_AA)
@@ -186,8 +211,6 @@ def interactive():
     One robot in the Isaac Sim window; the instruction comes from the terminal, or with --ui from the
     RICLAB command window (command_panel.py).
     """
-    if not args.vlm_url:
-        args.vlm_device = "cpu"                           # the GPU is the renderer's (8 GB)
     panel = None
     if args.ui:
         from command_panel import CommandPanel
@@ -204,9 +227,11 @@ def interactive():
 
         panel.set_state(status="starting Isaac Sim…")
     env = make_env(1, render=False)
+    focus_env(env, 0)                                     # GUI viewport on the robot (cfg.viewer is not applied by itself)
     student = load_student(os.path.join(TASK_DIR, args.student) if not os.path.isabs(args.student) else args.student,
                            device=env.device)
-    ctrl = LanguageInsertController(env, student, ground, follow_choice=True)
+    ctrl = LanguageInsertController(env, student, ground, follow_choice=True, method=args.grounding,
+                                    color_hints=not args.no_color_hints)
     env.auto_reset = False
     zero = torch.zeros(1, 7, device=env.device)
 
@@ -289,17 +314,22 @@ def main():
     env = make_env(n, render=args.video)
     student = load_student(os.path.join(TASK_DIR, args.student) if not os.path.isabs(args.student) else args.student,
                            device=env.device)
-    ctrl = LanguageInsertController(env, student, ground)
+    ctrl = LanguageInsertController(env, student, ground, method=args.grounding, color_hints=not args.no_color_hints)
     env.auto_reset = False
     obs, _ = env.reset()
     ctrl.reset(range(n))
     writer, out = None, ""
     if args.video:
-        for _ in range(3):
-            env.render()
-        out = args.output or os.path.join(TASK_DIR, "videos", f"language_{args.view}.mp4")
+        global SCENE_CAM
+        SCENE_CAM = RgbCamera("/World/VideoCamera", *VIEW[0])
+        SCENE_CAM.look(*env_view(env, 0))
+        for _ in range(3):                                # the first frames come out dark
+            SCENE_CAM.image(env.sim)
+        tag = "_cable" if args.actuation == "cable" else ""
+        out = args.output or os.path.join(TASK_DIR, "videos", f"language_{args.view}{tag}.mp4")
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-        writer = cv2.VideoWriter(out, cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (VIEW[0][0] + PANEL_W, VIEW[0][1]))
+        from isaac3_compat import Mp4Writer  # opencv without ffmpeg in Isaac Sim 6
+        writer = Mp4Writer(out, 25.0, (VIEW[0][0] + PANEL_W, VIEW[0][1]))
     results, steps, t0 = [], np.zeros(n, dtype=int), time.time()
     while len(results) < args.episodes:
         obs, _, _, _, extras = env.step(ctrl.step_actions(obs))
@@ -339,7 +369,7 @@ def main():
 
 
 def report(res, wall):
-    print(f"\n=== Stage 5: {len(res)} episodes, {wall:.0f} s ===")
+    print(f"\n=== Stage 5: {len(res)} episodes, {args.actuation} actuation, VLM {args.vlm_url or args.vlm_model} ({args.grounding}), {wall:.0f} s ===")
     for kind in ("all", "color", "position"):
         r = [x for x in res if kind == "all" or x["kind"] == kind]
         if not r:

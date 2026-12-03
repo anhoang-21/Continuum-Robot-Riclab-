@@ -253,7 +253,8 @@ class SearchInsertController:
             if self._refresh:                               # estimates accepted this step: new observation
                 obs = env._get_observations()
                 env.obs_buf = obs
-            policy_act = self.actor(TensorDict({"policy": obs["policy"].to("cpu")}, batch_size=[n])).to(env.device)
+            dev = next(self.actor.parameters()).device       # GPU when the play script moved the actor there
+            policy_act = self.actor(TensorDict({"policy": obs["policy"].to(dev)}, batch_size=[n], device=dev)).to(env.device)
             idx = torch.as_tensor(ins, device=env.device)
             act[idx] = policy_act[idx]
         return act

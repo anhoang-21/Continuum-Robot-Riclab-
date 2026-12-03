@@ -1,5 +1,67 @@
 # Vertical-pipe task in Isaac Lab (port of the MuJoCo version)
 
+> **Isaac Sim 6.2 / Isaac Lab 3.0 (branch `isaaclab3-port`).** The joint env, the cable env, training and
+> `play_vertical_pipe.py` were ported from Isaac Lab 2.3.2: quaternions (x, y, z, w), `ProxyArray.torch`,
+> `write_*_to_sim_index`, `robot.actuators.target_command`, `isaaclab_physx.physics.PhysxCfg / PhysxManager`,
+> the new MJCF importer (mujoco-usd-converter: `<usd_dir>/<name>/<name>.usda`, nested rigid bodies), warp
+> arrays from the tensor views, and `isaac3_compat.py` for the removed viewport controller / `rgb_array`
+> rendering (video = own USD camera + replicator, written with imageio-ffmpeg since the env's opencv has no ffmpeg).
+>
+> ```cmd
+> run.bat convert_mjcf_to_usd.py --no-visual        :: robot (colliders only) + pipe USDs
+> run.bat prepare_meshes.py                         :: CAD STL (assets\meshes_stl) -> OBJ (assets\meshes)
+> run.bat convert_mjcf_to_usd.py --visual-only      :: continuum_visual.usda with the CAD meshes (play / video)
+> run.bat tests\check_isaac_env.py                  :: kinematics 0.003 mm vs MJCF, resets, random actions, snapshot
+> run.bat train_vertical_pipe.py --fast             :: 512 envs x 32 steps, PPO on cuda, 10M steps (~40 min, ~5.7k steps/s)
+> run.bat play_vertical_pipe.py --headless --episodes 100
+> run.bat play_vertical_pipe.py --video --episodes 5
+> ```
+> `--fast` keeps the SB3 minibatch (1024) and 10 epochs, i.e. the same gradient steps per sample, with short
+> rollouts over many envs; evaluation runs 512 parallel episodes every 500k steps. Throughput of the env
+> (random actions, `tests\bench_envs.py`, RTX 5080 Laptop): 64 envs 1.1k, 128 2.0k, 256 3.9k, 512 7.2k env-steps/s.
+> Result of `train_vertical_pipe.py --fast` (10M steps, 41.6 min): last eval 100 % of 512 episodes, reward
+> 110.5 +/- 2.5; `play_vertical_pipe.py --headless --episodes 100`: rig 99 % (1 rim hit), random 100 %.
+> Vision, student and language scripts also run on Isaac Lab 3.0, with the joint or the cable robot
+> (`--actuation cable`: the policies send bend rates, `cable_env` turns them into motor positions with the
+> compensation law, `cable_vision.py`). All on the GPU, VLM = Qwen3-VL-4B-Instruct (bf16, ~9.3 GB VRAM) in
+> `C:\IsaacLab\hf_models` (`HF_HOME`):
+>
+> ```cmd
+> run.bat play_vision.py --episodes 16 [--actuation cable]          :: vision pipeline + PPO, rig and random pipe
+> run.bat train_student.py --num_envs 64 --iterations 150 --meshes  :: DAgger student (teacher models\ppo_vpipe)
+> run.bat train_student.py --multi --init models\student_vpipe\final.pt --meshes --num_envs 64 --iterations 100 --beta-iters 3 --buffer 150000 --run-name student_multi
+> run.bat play_vision.py --student models\student_vpipe\final.pt --meshes --episodes 100 [--actuation cable]
+> run.bat eval_grounding.py --method som --color-hints               :: 300 scenes, no Isaac Sim
+> run.bat play_language.py --episodes 100 --num_envs 8               :: joint robot
+> run.bat play_language.py --actuation cable --episodes 100 --num_envs 6
+> run.bat play_language.py --video --episodes 8 --actuation cable --draw-cables
+> run.bat play_language.py --interactive                             :: type your own instruction (--ui: command window)
+> ```
+>
+> Grounding is now Set-of-Mark (`--grounding som`, default): perception finds the pipe mouths in the overview
+> RGB-D image, they are numbered on the image, the prompt adds the measured left-right order, distance to the
+> camera and the tube colour (HSV, occlusion checked with depth), and the VLM answers with a number.
+> `--grounding box` is the old box answer. Results (RTX 5080 Laptop 16 GB):
+>
+> | | grounding (300 scenes) | time / scene |
+> |---|---|---|
+> | 4B, box | 96.3 % | 1.8 s |
+> | 4B, SoM | 97.7 % | 0.24 s |
+> | 4B, SoM + colour hints (default) | 99.3 % | 0.24 s |
+>
+> | `play_language.py`, 100 episodes | grounding right | task success | VLM | peak VRAM |
+> |---|---|---|---|---|
+> | joint, 8 envs | 100 % | 99 % (1 missed pipe) | 0.21 s | 15.65 GB |
+> | cable, 6 envs | 100 % | 99 % (1 missed pipe) | 0.20 s | 15.30 GB |
+>
+> `play_vision.py` (16 episodes each): joint rig 100 %, random 93.8 %; cable rig 100 %, random 93.8 %.
+> Isaac Sim + 4B fill almost all of the 16 GB, so keep `--num_envs` <= 8. `models\student_multi\final.pt` is the
+> iteration-75 checkpoint (the run stopped at iteration 97 after a Windows GPU reset, TDR, on wake from standby).
+> CAD meshes: the STL files of the URDF export (Drive folder ContinuumRobot_K22_URDF_V12/meshes) go into
+> `assets\meshes_stl`. `prepare_meshes.py` simplifies only Base_Arm (1.99M -> 365k triangles, mostly its six
+> threaded ball screws; max deviation 0.24 mm from the CAD surface) and keeps any mesh whose simplification would
+> deviate more than 0.5 mm. Without the meshes the robot is drawn with its 15 collision cylinders.
+
 Port of `D:\mujoco\Continuum_MuJoCo\task_vertical_pipe` (continuum robot bends into an S-shape
 and feeds down through a vertical pipe) to Isaac Sim 5.1 / Isaac Lab 2.3.2, trained with rsl_rl.
 Observation, action, reward, termination, reset / randomization, `dt` and `frame_skip` are the
@@ -31,7 +93,7 @@ Videos (policy trained in MuJoCo, run in Isaac Sim): [12 random pipes, two-panel
 | `preinsert.py`, `student_env.py` | pre-insertion hand-over poses (pipe in view) and the student's training starts |
 | `student_policy.py`, `train_student.py` | image-based student (CNN on the tip RGB-D image + joint commands) and its DAgger training |
 | `multi_pipe.py`, `multi_pipe_env.py` | Stage 5 scenes: 3 pipes of different tube colours, an instruction, an overview camera |
-| `vlm.py` | local VLM (Qwen3-VL-2B, optional 4B): instruction + overview image -> box; HTTP server / client |
+| `vlm.py` | local VLM (Qwen3-VL-4B): Set-of-Mark choice (numbered pipes -> number) or box; HTTP server / client |
 | `command_panel.py` | RICLAB command window for `play_language.py --ui` |
 | `language_pipeline.py`, `play_language.py` | instruction -> VLM -> pipe -> pre-insertion pose -> image-based student; statistics / MP4 |
 | `make_grounding_set.py`, `eval_grounding.py` | grounding benchmark: rendered scenes with ground truth, VLM accuracy without Isaac Sim |
@@ -149,7 +211,7 @@ section 2 run through the discs of section 1 (anchor Seg10), those of section 3 
 Parameters (`CableVerticalPipeEnvCfg`) are estimates, not identified on the robot: cable stiffness / damping /
 preload, backbone stiffness. If the robot vibrates, lower `cable_stiffness` or use `sim.dt = 1 ms`, `decimation = 20`.
 Not modelled: cable friction in the holes / sheaths, cable slack beyond the one-way spring, motor dynamics
-(the screws follow the command exactly). `vision_env`, the student and the language pipeline still use the joint env.
+(the screws follow the command exactly). `play_vision.py` and `play_language.py` take `--actuation cable` (bend-rate commands, see above).
 
 ## MJCF -> USD
 
@@ -337,8 +399,8 @@ Video: [the same 8 random pipes as above (seed 1), inserted by the student](medi
 
 ```cmd
 %ISAAC% train_student.py --num_envs 64 --iterations 150 --meshes        :: 614k steps, 18 min
-%ISAAC% play_vision.py --student models\student_vpipeinal.pt --meshes --episodes 100
-%ISAAC% play_vision.py --student models\student_vpipeinal.pt --video --view close --pipe-mode random --episodes 8 --seed 1
+%ISAAC% play_vision.py --student models\student_vpipe\final.pt --meshes --episodes 100
+%ISAAC% play_vision.py --student models\student_vpipe\final.pt --video --view close --pipe-mode random --episodes 8 --seed 1
 %ISAAC% make_showcase_video.py                                           :: videos\showcase.mp4 (no Isaac Sim needed)
 ```
 
@@ -405,14 +467,14 @@ Pipeline (`language_pipeline.LanguageInsertController`):
 4. the robot goes to the target's pre-insertion pose (clear of the other pipes) and the **image-based
    student** threads it.
 
-The student was fine-tuned for these scenes (`train_student.py --multi --init models\student_vpipeinal.pt`,
+The student was fine-tuned for these scenes (`train_student.py --multi --init models\student_vpipe\final.pt`,
 410k steps, 13 min): other pipes around, tube colour of the target random (25 % the original light
 blue). It succeeds in 100 % of the episodes it drives from iteration 10 on.
 
 ```cmd
 %ISAAC% make_grounding_set.py --scenes 300                   :: rendered scenes + ground truth (data\grounding)
 %ISAAC% eval_grounding.py                                     :: VLM accuracy, no Isaac Sim
-%ISAAC% train_student.py --multi --init models\student_vpipeinal.pt --meshes --num_envs 64 --iterations 100 --beta-iters 3 --buffer 150000 --run-name student_multi
+%ISAAC% train_student.py --multi --init models\student_vpipe\final.pt --meshes --num_envs 64 --iterations 100 --beta-iters 3 --buffer 150000 --run-name student_multi
 %ISAAC% vlm.py --serve --device cpu                           :: the VLM in its own process (the 8 GB GPU is Isaac Sim's)
 %ISAAC% play_language.py --interactive                        :: Isaac Sim window, type your own instruction
 %ISAAC% play_language.py --ui                                 :: same, with the RICLAB command window (command_panel.py)
