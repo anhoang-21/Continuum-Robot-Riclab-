@@ -24,9 +24,12 @@
 > Vision, student and language scripts also run on Isaac Lab 3.0, with the joint or the cable robot
 > (`--actuation cable`: the policies send bend rates, `cable_env` turns them into motor positions with the
 > compensation law, `cable_vision.py`). All on the GPU, VLM = Qwen3-VL-4B-Instruct (bf16, ~9.3 GB VRAM) in
-> `C:\IsaacLab\hf_models` (`HF_HOME`):
+> `C:\IsaacLab\hf_models` (`HF_HOME`). The VLM is not in the repo (8.3 GB, Apache-2.0, on Hugging Face):
+> `download_models.py` fetches the pinned commit (`vlm.REVISIONS`), and `run.bat` then loads it offline
+> (`HF_HUB_OFFLINE=1`; `set HF_HUB_OFFLINE=0` before `run.bat` to fetch something else):
 >
 > ```cmd
+> run.bat download_models.py                                        :: Qwen3-VL-4B (8.3 GB) into %HF_HOME%\hub, once
 > run.bat play_vision.py --episodes 16 [--actuation cable]          :: vision pipeline + PPO, rig and random pipe
 > run.bat train_student.py --num_envs 64 --iterations 150 --meshes  :: DAgger student (teacher models\ppo_vpipe)
 > run.bat train_student.py --multi --init models\student_vpipe\final.pt --meshes --num_envs 64 --iterations 100 --beta-iters 3 --buffer 150000 --run-name student_multi
@@ -57,8 +60,9 @@
 > `play_vision.py` (16 episodes each): joint rig 100 %, random 93.8 %; cable rig 100 %, random 93.8 %.
 > Isaac Sim + 4B fill almost all of the 16 GB, so keep `--num_envs` <= 8. `models\student_multi\final.pt` is the
 > iteration-75 checkpoint (the run stopped at iteration 97 after a Windows GPU reset, TDR, on wake from standby).
-> CAD meshes: the STL files of the URDF export (Drive folder ContinuumRobot_K22_URDF_V12/meshes) go into
-> `assets\meshes_stl`. `prepare_meshes.py` simplifies only Base_Arm (1.99M -> 365k triangles, mostly its six
+> CAD meshes: the STL files of the URDF export (ContinuumRobot_K22_URDF_V12/meshes) are in
+> `assets\meshes_stl`, stored with Git LFS (`git lfs install` before cloning, or `git lfs pull` after).
+> `prepare_meshes.py` simplifies only Base_Arm (1.99M -> 365k triangles, mostly its six
 > threaded ball screws; max deviation 0.24 mm from the CAD surface) and keeps any mesh whose simplification would
 > deviate more than 0.5 mm. Without the meshes the robot is drawn with its 15 collision cylinders.
 

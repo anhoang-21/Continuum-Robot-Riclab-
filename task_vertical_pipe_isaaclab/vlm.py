@@ -40,6 +40,9 @@ import numpy as np
 
 MODELS = {"2b": "Qwen/Qwen3-VL-2B-Instruct", "4b": "Qwen/Qwen3-VL-4B-Instruct"}
 MODEL_ID = MODELS["4b"]
+# exact Hugging Face commits the results in the README were measured with (download: run.bat download_models.py);
+# None = latest. A pinned commit also loads offline (run.bat sets HF_HUB_OFFLINE=1).
+REVISIONS = {"Qwen/Qwen3-VL-4B-Instruct": "ebb281ec70b05090aa6165b016eac8ec08e71b17"}
 # downloaded models live under $HF_HOME/hub (default C:/IsaacLab/hf_models, see README)
 CACHE_DIR = os.path.join(os.environ.get("HF_HOME", "C:/IsaacLab/hf_models"), "hub")
 PROMPTS = {
@@ -88,9 +91,10 @@ class QwenGrounder:
         self.device, self.prompt = device, prompt
         model_id = MODELS.get(model_id, model_id)
         self.model_id = model_id
-        self.processor = AutoProcessor.from_pretrained(model_id, cache_dir=CACHE_DIR)
+        revision = REVISIONS.get(model_id)
+        self.processor = AutoProcessor.from_pretrained(model_id, cache_dir=CACHE_DIR, revision=revision)
         self.model = Qwen3VLForConditionalGeneration.from_pretrained(model_id, dtype=getattr(torch, dtype),
-                                                                     cache_dir=CACHE_DIR)
+                                                                     cache_dir=CACHE_DIR, revision=revision)
         self.model.to(device).eval()
         self.load_s = time.time() - t0
 

@@ -1,0 +1,2 @@
+task_vertical_pipe_isaaclab/assets/meshes_stl/*.STL filter=lfs diff=lfs merge=lfs -text
+task_vertical_pipe_isaaclab/assets/meshes_stl/*.stl filter=lfs diff=lfs merge=lfs -text
